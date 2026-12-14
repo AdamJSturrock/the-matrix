@@ -204,10 +204,10 @@ export class RealEarthQuadtree {
     parent,
     anchorFrame,
     minZoom = 2,
-    maxZoom = 18,
-    gridRes = 28,
-    maxConcurrentFetches = 24,
-    maxCacheSize = 520,
+    maxZoom = 17,
+    gridRes = 20,
+    maxConcurrentFetches = 20,
+    maxCacheSize = 320,
   }) {
     this.parent = parent
     this.anchorFrame = anchorFrame
@@ -492,7 +492,7 @@ export class RealEarthQuadtree {
     const mat = new THREE.MeshStandardNodeMaterial({
       roughness: 0.86,
       metalness: 0.04,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
     })
 
     const vUnitDir = varying(attribute('aUnitDir', 'vec3'))
@@ -533,6 +533,9 @@ export class RealEarthQuadtree {
       waterVisible: this._uWaterVisible,
     })
 
+    // Compute micro-PBR land detail ONCE and share across colorNode & roughnessNode
+    const micro = sampleMicroDetail(wPos, camDist)
+
     mat.colorNode = Fn(() => {
       // Real 256x256 bathymetry visualization when Water is toggled OFF (exposes Mid-Atlantic Ridge, Mariana Trench & shelves!)
       const bathyDepthM = max(bathySample.r.mul(400.0), bathySample.g.mul(5500.0))
@@ -548,14 +551,12 @@ export class RealEarthQuadtree {
       const baseLandRgb = mix(satRgb, bathyCol, dryReveal)
 
       // GPU Procedural Micro-PBR Surface Detail (blended smoothly as camDist < 750 m -> ±9% crisp land micro-contrast!)
-      const micro = sampleMicroDetail(wPos, camDist)
       const albedoMod = float(1.0).add(clamp(micro.mul(0.24), -0.09, 0.09))
       const landColor = baseLandRgb.mul(albedoMod)
       return mix(landColor, ocean.color, ocean.waterMask)
     })()
 
     mat.roughnessNode = Fn(() => {
-      const micro = sampleMicroDetail(wPos, camDist)
       const landRough = clamp(float(0.85).sub(micro.mul(0.34)), 0.62, 0.98)
       return mix(landRough, ocean.roughness, ocean.waterMask)
     })()
@@ -929,7 +930,7 @@ export class RealEarthQuadtree {
       const mat = this._createTileMaterial(satTex, nightTex, bathyTex, demUvTransform)
       const mesh = new THREE.Mesh(geo, mat)
       mesh.frustumCulled = false
-      mesh.receiveShadow = z >= 13
+      mesh.receiveShadow = z >= 15
       mesh.visible = false
       this.group.add(mesh)
 
@@ -958,7 +959,8 @@ export class RealEarthQuadtree {
    * using the highest-resolution loaded Terrarium DEM tile covering that point!
    */
   sampleRealElevationWithZoom(latDeg, lonDeg) {
-    for (let z = this.maxZoom; z >= this.minZoom; z--) {
+    const startZ = Math.min(this.maxZoom, MAX_DEM_ZOOM)
+    for (let z = startZ; z >= this.minZoom; z--) {
       const { fx, fy } = latLonToTileFrac(latDeg, lonDeg, z)
       const n = 1 << z
       const tx = ((Math.floor(fx) % n) + n) % n
@@ -967,7 +969,7 @@ export class RealEarthQuadtree {
       if (rec && rec.status === 'ready' && rec.dem) {
         const u = fx - Math.floor(fx)
         const v = fy - Math.floor(fy)
-        return { elev: sampleTileDem(rec.dem, z, tx, ty, u, v), zoom: Math.min(z, MAX_DEM_ZOOM) }
+        return { elev: sampleTileDem(rec.dem, z, tx, ty, u, v), zoom: z }
       }
     }
     return { elev: 0, zoom: 0 }
@@ -1126,12 +1128,15 @@ export class RealEarthQuadtree {
       const cosLat = Math.max(0.22, Math.cos(midLL.latDeg * DEG2RAD))
       const tileSpanM = ((2 * Math.PI * R_EARTH) / n) * cosLat
 
-      // View-cone alignment: prioritize tiles RIGHT IN FRONT OF THE CAMERA so z16-z18 arrives fast!
+      // View-cone alignment & frustum cull: skip tiles behind the camera completely!
       const viewDot = (vx * camFwdECEF.x + vy * camFwdECEF.y + vz * camFwdECEF.z) / dist
-      const inFront = viewDot > -0.15 || dist < tileSpanM * 1.45
+      if (z > this.minZoom && viewDot < -0.28 && dist > tileSpanM * 1.15) {
+        return
+      }
+      const inFront = viewDot > -0.15 || dist < tileSpanM * 1.35
       const viewPenalty = viewDot > 0.35 ? 0.35 : viewDot > -0.05 ? 1.0 : 4.5
 
-      // Priority: minZoom global base first, then closest-in-view tiles drill straight down to z18!
+      // Priority: minZoom global base first, then closest-in-view tiles drill down cleanly
       const priority =
         z === this.minZoom
           ? -3000 + dist * 0.00001
@@ -1139,8 +1144,23 @@ export class RealEarthQuadtree {
 
       const rec = this._requestTile(z, tx, ty, priority)
 
-      // Generous split multiplier (2.65 in front of camera) so looked-at ground ALWAYS upgrades to crisp z16-z18!
-      const splitMult = viewDot > 0.3 ? 2.65 : viewDot > -0.05 ? 1.95 : 1.3
+      // Zoom-aware split budget: sharp near the camera, lean toward the horizon (caps active tiles ~65-110!)
+      const splitMult =
+        z <= 12
+          ? viewDot > 0.3
+            ? 2.1
+            : viewDot > -0.05
+              ? 1.6
+              : 1.0
+          : z <= 15
+            ? viewDot > 0.3
+              ? 1.65
+              : viewDot > -0.05
+                ? 1.2
+                : 0.8
+            : viewDot > 0.35
+              ? 1.15
+              : 0.72
       const wantSplit = z < this.maxZoom && inFront && dist < tileSpanM * splitMult
       if (wantSplit) {
         const cz = z + 1

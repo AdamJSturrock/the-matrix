@@ -18,8 +18,8 @@ import {
   select,
   sin,
   smoothstep,
+  vec2,
   vec3,
-  vec4,
 } from 'three/tsl'
 
 export const DEFAULT_MAX_DEM_ZOOM = 14
@@ -117,49 +117,35 @@ export function computeDemUvTransform(z, tx, ty, maxDemZoom = DEFAULT_MAX_DEM_ZO
  * WebGPU TSL Ocean Water VFX Helpers
  * ========================================================================== */
 
-/** Periodic 3D hash matching `MICRO_WRAP_METERS = 256.0` (zero wrap pop, zero tile seam) */
-const hash3Periodic = Fn(([c, period]) => {
+/** Fast 2D periodic hash (4 corners vs 8 in 3D -> 2x faster wave shader!) */
+const hash2Periodic = Fn(([c, period]) => {
   const w = c.sub(floor(c.div(period)).mul(period))
-  return fract(sin(dot(w, vec3(127.1, 311.7, 74.7))).mul(43758.5453))
+  return fract(sin(dot(w, vec2(127.1, 311.7))).mul(43758.5453))
 })
 
 /**
- * Periodic 3D cubic-Hermite value noise returning `vec4(value, d/dx, d/dy, d/dz)`.
- * Analytic derivatives give artifact-free wave normals in a single 8-corner lookup.
+ * Periodic 2D cubic-Hermite value noise returning `vec3(value, d/du, d/dv)`.
+ * Analytic derivatives give crisp animated ocean wave normals in just 4 corner lookups!
  */
-const valueNoise3PeriodicGrad = Fn(([p, period]) => {
+const valueNoise2PeriodicGrad = Fn(([p, period]) => {
   const i = floor(p)
   const f = fract(p)
   const u = f.mul(f).mul(float(3.0).sub(f.mul(2.0)))
   const du = f.mul(float(1.0).sub(f)).mul(6.0)
 
-  const n000 = hash3Periodic(i.add(vec3(0.0, 0.0, 0.0)), period)
-  const n100 = hash3Periodic(i.add(vec3(1.0, 0.0, 0.0)), period)
-  const n010 = hash3Periodic(i.add(vec3(0.0, 1.0, 0.0)), period)
-  const n110 = hash3Periodic(i.add(vec3(1.0, 1.0, 0.0)), period)
-  const n001 = hash3Periodic(i.add(vec3(0.0, 0.0, 1.0)), period)
-  const n101 = hash3Periodic(i.add(vec3(1.0, 0.0, 1.0)), period)
-  const n011 = hash3Periodic(i.add(vec3(0.0, 1.0, 1.0)), period)
-  const n111 = hash3Periodic(i.add(vec3(1.0, 1.0, 1.0)), period)
+  const n00 = hash2Periodic(i.add(vec2(0.0, 0.0)), period)
+  const n10 = hash2Periodic(i.add(vec2(1.0, 0.0)), period)
+  const n01 = hash2Periodic(i.add(vec2(0.0, 1.0)), period)
+  const n11 = hash2Periodic(i.add(vec2(1.0, 1.0)), period)
 
-  const nx00 = mix(n000, n100, u.x)
-  const nx10 = mix(n010, n110, u.x)
-  const nx01 = mix(n001, n101, u.x)
-  const nx11 = mix(n011, n111, u.x)
+  const nx0 = mix(n00, n10, u.x)
+  const nx1 = mix(n01, n11, u.x)
 
-  const nxy0 = mix(nx00, nx10, u.y)
-  const nxy1 = mix(nx01, nx11, u.y)
+  const val = mix(nx0, nx1, u.y)
+  const dx = mix(n10.sub(n00), n11.sub(n01), u.y).mul(du.x)
+  const dy = nx1.sub(nx0).mul(du.y)
 
-  const val = mix(nxy0, nxy1, u.z)
-  const dx = mix(
-    mix(n100.sub(n000), n110.sub(n010), u.y),
-    mix(n101.sub(n001), n111.sub(n011), u.y),
-    u.z,
-  ).mul(du.x)
-  const dy = mix(nx10.sub(nx00), nx11.sub(nx01), u.z).mul(du.y)
-  const dz = nxy1.sub(nxy0).mul(du.z)
-
-  return vec4(val, dx, dy, dz)
+  return vec3(val, dx, dy)
 })
 
 /**
@@ -246,11 +232,10 @@ export function evaluateOceanWaterTSL({
   const T = normalize(cross(refAxis, N))
   const B = normalize(cross(N, T))
 
-  // 4. Multi-Scale Live-Wind Animated Waves (3 periodic octaves, zero wrap-pop, zero moiré!)
+  // 4. Fast 2D Tangent-Plane Live-Wind Animated Waves (2 octaves, 8 hashes vs 24 -> 3x faster!)
   const windLen = max(float(0.001), length(windVec))
   const windDir2 = windVec.div(windLen)
-  const windDir3D = normalize(T.mul(windDir2.x).add(B.mul(windDir2.y)))
-  const crossWind3D = normalize(cross(N, windDir3D))
+  const crossWind2 = vec2(windDir2.y.negate(), windDir2.x)
 
   const ws = max(float(0.5), windSpeed)
   const beaufort = clamp(ws.div(15.0), 0.18, 1.35)
@@ -259,37 +244,30 @@ export function evaluateOceanWaterTSL({
   const altFade = float(1.0).sub(smoothstep(18000.0, 35000.0, camAlt))
   const fadeSwell = float(1.0).sub(smoothstep(4500.0, 32000.0, camDist)).mul(altFade)
   const fadeChop = float(1.0).sub(smoothstep(900.0, 6500.0, camDist)).mul(altFade)
-  const fadeRipple = float(1.0).sub(smoothstep(120.0, 950.0, camDist)).mul(altFade)
 
-  // All 3 frequencies divide MICRO_WRAP_METERS (256 m) cleanly: periods 16, 64, 256
-  const pSwell = wPos.mul(0.0625).sub(windDir3D.mul(time.mul(advectRate.mul(0.55))))
-  const pChop = wPos
+  // Project world-locked wPos onto local tangent plane (T, B)
+  const uvOcean = vec2(dot(wPos, T), dot(wPos, B))
+  const pSwell = uvOcean.mul(0.0625).sub(windDir2.mul(time.mul(advectRate.mul(0.55))))
+  const pChop = uvOcean
     .mul(0.25)
-    .sub(windDir3D.mul(0.65).add(crossWind3D.mul(0.76)).mul(time.mul(advectRate.mul(1.15))))
-  const pRipple = wPos
-    .mul(1.0)
-    .sub(windDir3D.mul(-0.35).add(crossWind3D.mul(0.94)).mul(time.mul(advectRate.mul(2.1))))
+    .sub(windDir2.mul(0.65).add(crossWind2.mul(0.76)).mul(time.mul(advectRate.mul(1.25))))
 
-  const oct1 = valueNoise3PeriodicGrad(pSwell, float(16.0))
-  const oct2 = valueNoise3PeriodicGrad(pChop, float(64.0))
-  const oct3 = valueNoise3PeriodicGrad(pRipple, float(256.0))
+  const oct1 = valueNoise2PeriodicGrad(pSwell, float(16.0))
+  const oct2 = valueNoise2PeriodicGrad(pChop, float(64.0))
 
   // Shape primary wind swell into rolling crests with analytic chain-rule derivative
   const swellPhase = oct1.x.sub(0.5).mul(4.2)
-  const swellGrad = oct1.yzw.mul(cos(swellPhase).mul(0.65))
+  const swellGrad2 = oct1.yz.mul(cos(swellPhase).mul(0.65))
 
   const shelterDamp = mix(float(0.55), float(1.0), smoothstep(0.0, 14.0, depthShelf))
-  const grad3D = swellGrad
+  const grad2 = swellGrad2
     .mul(0.14)
     .mul(fadeSwell)
-    .add(oct2.yzw.mul(0.13).mul(fadeChop))
-    .add(oct3.yzw.mul(0.085).mul(fadeRipple))
+    .add(oct2.yz.mul(0.15).mul(fadeChop))
     .mul(beaufort)
     .mul(shelterDamp)
 
-  const gradT = dot(grad3D, T)
-  const gradB = dot(grad3D, B)
-  const waveN = normalize(N.sub(T.mul(gradT)).sub(B.mul(gradB)))
+  const waveN = normalize(N.sub(T.mul(grad2.x)).sub(B.mul(grad2.y)))
 
   // 5. Animated Breaking Coastal Surf Foam & Storm Whitecaps
   const surfFade = float(1.0)
@@ -299,7 +277,7 @@ export function evaluateOceanWaterTSL({
   const shoreKiss = smoothstep(0.76, 0.98, surfZone01)
   const waveNoise = oct1.x.mul(0.6).add(oct2.x.mul(0.4))
   const surfWave = sin(surfZone01.mul(14.0).add(time.mul(2.2)).add(waveNoise.mul(4.0)))
-  const foamBreakup = smoothstep(0.28, 0.72, oct2.x.mul(0.55).add(oct3.x.mul(0.45)))
+  const foamBreakup = smoothstep(0.28, 0.72, oct2.x)
   const coastalFoam = clamp(
     smoothstep(0.42, 0.88, surfWave)
       .mul(surfZone)

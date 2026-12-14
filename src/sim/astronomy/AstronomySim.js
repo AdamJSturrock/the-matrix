@@ -276,7 +276,7 @@ export class AstronomySim extends Subsystem {
     // Primary solar key light with crisp real-time PCFSoft shadow map
     this._sunLight = new THREE.DirectionalLight(0xfff4e0, 3.4)
     this._sunLight.castShadow = true
-    this._sunLight.shadow.mapSize.set(2048, 2048)
+    this._sunLight.shadow.mapSize.set(1024, 1024)
     this._sunLight.shadow.camera.left = -950
     this._sunLight.shadow.camera.right = 950
     this._sunLight.shadow.camera.top = 950
@@ -586,8 +586,8 @@ export class AstronomySim extends Subsystem {
       this._sunHaloMesh.lookAt(0, 0, 0)
     }
 
-    // Real-time directional sun shadows below 6.5 km when sun is above 4°; disabled in LEO/Orbit
-    const shadowsActive = alt < 6_500 && a.sunElevationDeg > 4
+    // Real-time directional sun shadows below 2.2 km when sun is above 4°; disabled in Sky/LEO/Orbit
+    const shadowsActive = alt < 2_200 && a.sunElevationDeg > 4
     this._sunLight.castShadow = shadowsActive
 
     if (shadowsActive) {
@@ -624,7 +624,7 @@ export class AstronomySim extends Subsystem {
       const dz = camECEF.z - af.anchorECEF.z
       const projR = dx * rightECEF.x + dy * rightECEF.y + dz * rightECEF.z + target.dot(lightRight)
       const projU = dx * upECEF.x + dy * upECEF.y + dz * upECEF.z + target.dot(lightUp)
-      const texelSize = (950 * 2) / 2048
+      const texelSize = (950 * 2) / 1024
       const remR = projR - Math.floor(projR / texelSize) * texelSize
       const remU = projU - Math.floor(projU / texelSize) * texelSize
       target.addScaledVector(lightRight, -remR)

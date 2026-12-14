@@ -123,10 +123,10 @@ export class PlanetSystem extends Subsystem {
       parent: scene,
       anchorFrame,
       minZoom: 2,
-      maxZoom: 18,
-      gridRes: 28,
-      maxConcurrentFetches: 24,
-      maxCacheSize: 520,
+      maxZoom: 17,
+      gridRes: 20,
+      maxConcurrentFetches: 20,
+      maxCacheSize: 320,
     })
 
     // 2. True 6-Face Procedural Tectonic Cubesphere Quadtree (0..540 Ma continental drift!)

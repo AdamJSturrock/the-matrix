@@ -395,9 +395,10 @@ export class HorizonGrassSystem extends Subsystem {
     }
     this._uAltFade.value = altFade
 
-    // Altitude-based LOD visibility (follows camera anywhere across local frame)
-    const inHorizonRange = alt < 2400
-    const showGrass = alt < 1800
+    // Altitude-based LOD visibility (skip invisible 0.5m grass above 420m in Real Earth mode!)
+    const isRealEarth = ws.planet.mode === 'real-earth'
+    const inHorizonRange = alt < (isRealEarth ? 1400 : 2400)
+    const showGrass = alt < (isRealEarth ? 420 : 1800)
     if (this._grassMesh) {
       this._grassMesh.visible = showGrass
     }
@@ -407,10 +408,11 @@ export class HorizonGrassSystem extends Subsystem {
     this._horizonActive = cullingEnabled && inHorizonRange
     this._horizonState.active = this._horizonActive
 
+    const moveThreshold = isRealEarth ? 4.5 : 2.0
     const horizonMoved =
       Number.isNaN(this._lastCamX) ||
-      Math.hypot(localPos.x - this._lastCamX, localPos.z - this._lastCamZ) > 2.0 ||
-      Math.abs(localPos.y - this._lastCamY) > 1.5 ||
+      Math.hypot(localPos.x - this._lastCamX, localPos.z - this._lastCamZ) > moveThreshold ||
+      Math.abs(localPos.y - this._lastCamY) > 2.5 ||
       cullingEnabled !== this._lastCullingEnabled ||
       debugEnabled !== this._lastDebugEnabled
 
