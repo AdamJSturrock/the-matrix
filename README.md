@@ -2,6 +2,12 @@
 
 **An open-source, WebGPU-powered living Earth-to-street simulation engine in your browser.**
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0ea5e9?style=for-the-badge)](https://adamjsturrock.github.io/the-matrix/)
+[![CI](https://github.com/AdamJSturrock/the-matrix/actions/workflows/ci.yml/badge.svg)](https://github.com/AdamJSturrock/the-matrix/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
+
+> **Try it live:** https://adamjsturrock.github.io/the-matrix/ · **Want to build a subsystem?** Start with [`ROADMAP.md`](ROADMAP.md) or grab a [`good first issue`](https://github.com/AdamJSturrock/the-matrix/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+
 Zoom smoothly across **7 orders of magnitude**—from standing at **1.7 m** eye level in a windswept coastal meadow with horizon-culled grass and flocks of birds, up through valley clouds and cruising aircraft, past the **420 km** International Space Station in Low Earth Orbit, all the way out to **12,500 km** orbital space above a true **6,371 km** spherical Earth with unit-sphere precision Rayleigh scattering, live lunar+solar gravitational ocean tides, continental tectonic drift, and real-time multi-domain telemetry.
 
 Built on **Vite + Three.js r187 WebGPU + TSL (Three Shading Language)** with a clean plugin-first `SimulationKernel` so anyone can drop in a new simulation subsystem under `src/sim/<name>/` and register it in **one line**.
