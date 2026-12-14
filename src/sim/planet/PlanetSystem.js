@@ -276,7 +276,7 @@ export class PlanetSystem extends Subsystem {
     this._realEarth.setVisible(isReal)
     this._quadtree.group.visible = !isReal
     if (isReal) {
-      this._realEarth.update(ws)
+      this._realEarth.update(ws, camera)
     } else {
       this._quadtree.update(ws)
     }

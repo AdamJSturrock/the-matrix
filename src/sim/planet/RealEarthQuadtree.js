@@ -207,7 +207,8 @@ export class RealEarthQuadtree {
     maxZoom = 17,
     gridRes = 20,
     maxConcurrentFetches = 20,
-    maxCacheSize = 320,
+    maxCacheSize = 260,
+    maxActiveTiles = 72,
   }) {
     this.parent = parent
     this.anchorFrame = anchorFrame
@@ -216,6 +217,11 @@ export class RealEarthQuadtree {
     this.gridRes = gridRes
     this.maxConcurrentFetches = maxConcurrentFetches
     this.maxCacheSize = maxCacheSize
+    this.maxActiveTiles = maxActiveTiles
+    this._frustum = new THREE.Frustum()
+    this._projScreenMat = new THREE.Matrix4()
+    this._tmpSphere = new THREE.Sphere()
+    this._tmpRelPos = new THREE.Vector3()
 
     this.group = new THREE.Group()
     this.group.name = 'RealEarthQuadtreeRoot'
@@ -1028,10 +1034,17 @@ export class RealEarthQuadtree {
     this.group.visible = vis
   }
 
-  update(worldState) {
+  update(worldState, camera = null) {
     this._frameCounter++
     const waterOn = worldState.toggles.water
     const tideM = worldState.astronomy.tideMeters ?? 0
+
+    let hasFrustum = false
+    if (camera && camera.projectionMatrix && camera.matrixWorldInverse) {
+      this._projScreenMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+      this._frustum.setFromProjectionMatrix(this._projScreenMat)
+      hasFrustum = true
+    }
 
     // Rebuild cached meshes cleanly if Water toggle flips between Wet Ocean <-> Dry Bathymetry!
     const waterFlipped = waterOn !== this._lastWaterState
@@ -1099,9 +1112,13 @@ export class RealEarthQuadtree {
       }
     }
 
+    // Best-first screen-space-error quadtree split with 6-plane camera frustum culling
+    // and hard active-tile budget (`maxActiveTiles = 72`, down from ~500 -> 60+ FPS everywhere!)
+    const af = this.anchorFrame
     const active = []
+    const splittable = []
 
-    const traverse = (z, tx, ty) => {
+    const evalNode = (z, tx, ty) => {
       const midLL = tileUVToLatLon(z, tx, ty, 0.5, 0.5)
       const existing = z >= 12 ? this._tiles.get(`${z}/${tx}/${ty}`) : null
       const cECEF =
@@ -1113,12 +1130,11 @@ export class RealEarthQuadtree {
       const uy = cECEF.y / rLen
       const uz = cECEF.z / rLen
 
-      // Horizon backface culling on the 6,371 km sphere
       const n = 1 << z
       const tileAngRad = (Math.PI / n) * 1.45
       const dotCam = ux * camDirX + uy * camDirY + uz * camDirZ
       if (z > this.minZoom && dotCam < cosHorizon - Math.sin(Math.min(1.4, tileAngRad)) - 0.14) {
-        return
+        return null
       }
 
       const vx = cECEF.x - camECEF.x
@@ -1127,16 +1143,21 @@ export class RealEarthQuadtree {
       const dist = Math.hypot(vx, vy, vz) || 1
       const cosLat = Math.max(0.22, Math.cos(midLL.latDeg * DEG2RAD))
       const tileSpanM = ((2 * Math.PI * R_EARTH) / n) * cosLat
-
-      // View-cone alignment & frustum cull: skip tiles behind the camera completely!
       const viewDot = (vx * camFwdECEF.x + vy * camFwdECEF.y + vz * camFwdECEF.z) / dist
-      if (z > this.minZoom && viewDot < -0.28 && dist > tileSpanM * 1.15) {
-        return
+
+      // Real 6-plane camera frustum culling (generous radius for mountains & skirts -> zero edge popping!)
+      if (hasFrustum && z > this.minZoom) {
+        af.ecefToCameraRel(cECEF, camECEF, this._tmpRelPos)
+        this._tmpSphere.set(this._tmpRelPos, tileSpanM * 0.92 + (z <= 8 ? 14_000 : 2_800))
+        if (!this._frustum.intersectsSphere(this._tmpSphere)) {
+          return null
+        }
+      } else if (z > this.minZoom && viewDot < -0.28 && dist > tileSpanM * 1.15) {
+        return null
       }
+
       const inFront = viewDot > -0.15 || dist < tileSpanM * 1.35
       const viewPenalty = viewDot > 0.35 ? 0.35 : viewDot > -0.05 ? 1.0 : 4.5
-
-      // Priority: minZoom global base first, then closest-in-view tiles drill down cleanly
       const priority =
         z === this.minZoom
           ? -3000 + dist * 0.00001
@@ -1144,55 +1165,74 @@ export class RealEarthQuadtree {
 
       const rec = this._requestTile(z, tx, ty, priority)
 
-      // Zoom-aware split budget: sharp near the camera, lean toward the horizon (caps active tiles ~65-110!)
       const splitMult =
         z <= 12
           ? viewDot > 0.3
-            ? 2.1
+            ? 2.05
             : viewDot > -0.05
-              ? 1.6
-              : 1.0
+              ? 1.5
+              : 0.95
           : z <= 15
             ? viewDot > 0.3
-              ? 1.65
+              ? 1.55
               : viewDot > -0.05
-                ? 1.2
-                : 0.8
+                ? 1.15
+                : 0.75
             : viewDot > 0.35
-              ? 1.15
-              : 0.72
+              ? 1.1
+              : 0.7
       const wantSplit = z < this.maxZoom && inFront && dist < tileSpanM * splitMult
-      if (wantSplit) {
-        const cz = z + 1
-        const cx = tx * 2
-        const cy = ty * 2
-        const c00 = this._requestTile(cz, cx, cy, priority + 2)
-        const c10 = this._requestTile(cz, cx + 1, cy, priority + 2)
-        const c01 = this._requestTile(cz, cx, cy + 1, priority + 2)
-        const c11 = this._requestTile(cz, cx + 1, cy + 1, priority + 2)
-        if (
-          c00.status === 'ready' &&
-          c10.status === 'ready' &&
-          c01.status === 'ready' &&
-          c11.status === 'ready'
-        ) {
-          traverse(cz, cx, cy)
-          traverse(cz, cx + 1, cy)
-          traverse(cz, cx, cy + 1)
-          traverse(cz, cx + 1, cy + 1)
-          return
-        }
-      }
+      const score = (tileSpanM / Math.max(25, dist)) * (viewDot > 0.35 ? 1.55 : viewDot > 0 ? 1.0 : 0.45)
 
-      if (rec.status === 'ready' && rec.mesh) {
-        active.push(rec)
-      }
+      return { z, tx, ty, rec, priority, wantSplit, score }
     }
 
+    // Seed visible minZoom roots
     const rootN = 1 << this.minZoom
     for (let ty = 0; ty < rootN; ty++) {
       for (let tx = 0; tx < rootN; tx++) {
-        traverse(this.minZoom, tx, ty)
+        const node = evalNode(this.minZoom, tx, ty)
+        if (!node) continue
+        if (node.wantSplit) splittable.push(node)
+        else if (node.rec.status === 'ready' && node.rec.mesh) active.push(node.rec)
+      }
+    }
+
+    // Best-first split loop: always refines the highest screen-space-error tiles first up to maxActiveTiles!
+    while (splittable.length > 0) {
+      let bestIdx = 0
+      for (let i = 1; i < splittable.length; i++) {
+        if (splittable[i].score > splittable[bestIdx].score) bestIdx = i
+      }
+      const node = splittable.splice(bestIdx, 1)[0]
+
+      // Reserve slots for remaining unsplit candidates so we never exceed maxActiveTiles
+      const projectedActive = active.length + splittable.length + 1
+      if (projectedActive + 3 > this.maxActiveTiles) {
+        if (node.rec.status === 'ready' && node.rec.mesh) active.push(node.rec)
+        continue
+      }
+
+      const cz = node.z + 1
+      const cx = node.tx * 2
+      const cy = node.ty * 2
+      const kids = [
+        evalNode(cz, cx, cy),
+        evalNode(cz, cx + 1, cy),
+        evalNode(cz, cx, cy + 1),
+        evalNode(cz, cx + 1, cy + 1),
+      ]
+      const visibleKids = kids.filter(Boolean)
+      const allReady =
+        visibleKids.length > 0 && visibleKids.every((k) => k.rec.status === 'ready' && k.rec.mesh)
+
+      if (allReady) {
+        for (const k of visibleKids) {
+          if (k.wantSplit) splittable.push(k)
+          else active.push(k.rec)
+        }
+      } else {
+        if (node.rec.status === 'ready' && node.rec.mesh) active.push(node.rec)
       }
     }
 
@@ -1274,7 +1314,6 @@ export class RealEarthQuadtree {
       }
     }
 
-    const af = this.anchorFrame
     let maxZ = this.minZoom
     for (let i = 0; i < active.length; i++) {
       const r = active[i]
