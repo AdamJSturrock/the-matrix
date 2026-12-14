@@ -19,6 +19,7 @@ import {
   uv,
   varying,
   vec3,
+  vec4,
 } from 'three/tsl'
 import { DEG2RAD, R_EARTH, clamp as clampJS, ecefToLatLonAlt, latLonAltToECEF } from '../../core/constants.js'
 
@@ -249,31 +250,161 @@ export class RealEarthQuadtree {
   }
 
   _buildPolarCaps() {
-    // Seamless Arctic (+85°..+90°N) & Antarctic (-85°..-90°S) spherical caps closing Web-Mercator poles
+    // Seamless sun-lit Arctic (+83.8°..+90°N) & Antarctic (-83.8°..-90°S) spherical caps
+    // closing the Web-Mercator ±85.05° poles with matching uSunDirECEF daylight/twilight/night shading
+    // and an organic feathered overlap collar so ZERO circular seam is visible from Orbit or LEO.
     const caps = []
     const mat = new THREE.MeshStandardNodeMaterial({
-      color: new THREE.Color(0xdbe6f2),
-      roughness: 0.78,
+      roughness: 0.82,
       metalness: 0.02,
+      transparent: true,
+      depthWrite: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+      side: THREE.DoubleSide,
     })
+
+    const vUnitDir = varying(attribute('aUnitDir', 'vec3'))
+    const vHemisphere = varying(attribute('aHemisphere', 'float'))
+    const vSeamT = varying(attribute('aSeamT', 'float'))
+    const vPoleT = varying(attribute('aPoleT', 'float'))
+
+    const samplePolarSurface = Fn(([uDir, hemi, poleT]) => {
+      // 3D ECEF unit-vector noise -> zero polar UV pinch and zero ±180° longitude seam
+      const n1 = valueNoise3Periodic(uDir.mul(18.0).add(vec3(3.1, 7.4, 2.9)), float(256.0))
+      const n2 = valueNoise3Periodic(uDir.mul(46.0).add(vec3(14.7, 2.3, 9.5)), float(256.0))
+      const n3 = valueNoise3Periodic(uDir.mul(128.0).add(vec3(27.2, 18.6, 5.1)), float(512.0))
+      const fbm = n1.mul(0.52).add(n2.mul(0.32)).add(n3.mul(0.16))
+
+      // Arctic (+1): deep polar ocean + open-water pressure leads + fractured sea-ice pack
+      // Outer rim (~83.8°..85.5°N) blends softly from Arctic Ocean tones into denser central pack ice
+      const packBias = smoothstep(0.06, 0.62, poleT).mul(0.30).add(0.16)
+      const iceField = fbm.mul(0.74).add(n2.mul(0.26))
+      const leadCrack = smoothstep(0.04, 0.22, n2.sub(0.5).abs().mul(2.0).add(n3.mul(0.15)))
+      const packMask = smoothstep(float(0.68).sub(packBias), float(0.85).sub(packBias), iceField).mul(leadCrack)
+      const youngIceMask = smoothstep(float(0.52).sub(packBias), float(0.74).sub(packBias), iceField)
+
+      const arcticOceanCol = vec3(0.012, 0.031, 0.066)
+      const arcticYoungIceCol = vec3(0.065, 0.135, 0.215)
+      const arcticPackCol = mix(vec3(0.38, 0.49, 0.61), vec3(0.62, 0.72, 0.82), n3)
+      const arcticWetCol = mix(
+        mix(arcticOceanCol, arcticYoungIceCol, youngIceMask.mul(0.52)),
+        arcticPackCol,
+        packMask,
+      )
+      // Dry-bathymetry mode fallback matching tile ocean floor palette
+      const arcticDryCol = mix(vec3(0.045, 0.065, 0.12), vec3(0.24, 0.22, 0.19), fbm)
+      const arcticCol = mix(arcticDryCol, arcticWetCol, this._uWaterVisible)
+
+      // Antarctic (-1): bright Antarctic ice sheet & polar plateau with subtle wind-sculpted sastrugi
+      const antShadow = vec3(0.45, 0.57, 0.71)
+      const antSnow = vec3(0.74, 0.82, 0.90)
+      const antarcticCol = mix(antShadow, antSnow, smoothstep(0.2, 0.8, fbm.mul(0.72).add(n3.mul(0.28))))
+
+      const isArctic = smoothstep(-0.5, 0.5, hemi)
+      const albedo = mix(antarcticCol, arcticCol, isArctic)
+      const openOcean = isArctic.mul(float(1.0).sub(packMask)).mul(this._uWaterVisible)
+      return vec4(albedo, openOcean)
+    })
+
+    mat.colorNode = Fn(() => {
+      const uDir = normalize(vUnitDir)
+      const sunDir = normalize(this._uSunDirECEF)
+      const ndl = dot(uDir, sunDir)
+      const dayLit = smoothstep(-0.14, 0.28, ndl)
+      const surf = samplePolarSurface(uDir, vHemisphere, vPoleT)
+      // Damp PBR albedo on the night side so anchor hemisphere light never turns polar ice flat grey
+      return surf.xyz.mul(mix(float(0.05), float(1.0), dayLit))
+    })()
+
+    mat.roughnessNode = Fn(() => {
+      const uDir = normalize(vUnitDir)
+      const surf = samplePolarSurface(uDir, vHemisphere, vPoleT)
+      const nFine = valueNoise3Periodic(uDir.mul(128.0).add(vec3(27.2, 18.6, 5.1)), float(512.0))
+      const iceRough = mix(float(0.86), float(0.74), nFine)
+      return mix(iceRough, float(0.24), surf.w)
+    })()
+
+    mat.emissiveNode = Fn(() => {
+      const uDir = normalize(vUnitDir)
+      const sunDir = normalize(this._uSunDirECEF)
+      const ndl = dot(uDir, sunDir)
+      const dayLit = smoothstep(-0.14, 0.28, ndl)
+      const nightMask = smoothstep(0.08, -0.14, ndl)
+      const surf = samplePolarSurface(uDir, vHemisphere, vPoleT)
+      const baseRgb = surf.xyz
+      const isOpenOcean = surf.w
+
+      // Exact daylight sky-fill matching Earth tiles + deep midnight blue-black on the night side
+      const skyFill = baseRgb.mul(dayLit.mul(0.36))
+      const nightAmbient = mix(vec3(0.004, 0.008, 0.018), baseRgb.mul(0.024), float(0.45)).mul(nightMask)
+
+      // Exact curved twilight terminator band matching Earth tiles from LEO & Orbit + warm polar dusk
+      const spaceVis = smoothstep(18000.0, 95000.0, this._uCamAlt)
+      const twiBand = pow(clamp(float(1.0).sub(ndl.sub(0.02).abs().div(0.16)), 0.0, 1.0), 2.2)
+      const twiGlow = vec3(0.92, 0.34, 0.1).mul(twiBand).mul(spaceVis).mul(0.24)
+      const polarDusk = vec3(0.86, 0.44, 0.22).mul(twiBand).mul(baseRgb).mul(0.14)
+
+      // Sunlit ocean Fresnel sky reflection & specular glint on Arctic open-water leads
+      const viewDir = normalize(positionWorld.negate())
+      const sunScene = normalize(this._uSunDirScene)
+      const upDot = max(float(0.0), dot(viewDir, vec3(0.0, 1.0, 0.0)))
+      const fresnel = pow(clamp(float(1.0).sub(upDot), 0.0, 1.0), 3.2)
+      const skyRefl = vec3(0.28, 0.56, 0.88).mul(fresnel).mul(0.24).mul(isOpenOcean).mul(dayLit)
+
+      const sDot = max(float(0.0), dot(viewDir, sunScene.negate()))
+      const sunGlint = vec3(1.0, 0.94, 0.82).mul(pow(sDot, 42.0).mul(0.24)).mul(isOpenOcean).mul(dayLit)
+
+      return skyFill.add(nightAmbient).add(twiGlow).add(polarDusk).add(skyRefl).add(sunGlint)
+    })()
+
+    mat.opacityNode = Fn(() => {
+      const uDir = normalize(vUnitDir)
+      const nEdge = valueNoise3Periodic(uDir.mul(18.0).add(vec3(3.1, 7.4, 2.9)), float(256.0))
+      // Organic seam feather over ±83.8°..±85.05°, guaranteed 0 at outer rim and 1.0 solid at/above ±85.05°
+      const edgePerturb = nEdge.sub(0.5).mul(0.42).mul(vSeamT).mul(float(1.0).sub(vSeamT)).mul(4.0)
+      return smoothstep(0.02, 0.98, clamp(vSeamT.add(edgePerturb), 0.0, 1.0))
+    })()
+
+    const overlapLat = 83.8
+    const collarRings = 6
+    const innerRings = 12
+    const totalRings = collarRings + innerRings
+    const segs = 72
+
     for (const sign of [1, -1]) {
-      const rings = 8
-      const segs = 48
       const verts = []
       const nrms = []
+      const unitDirs = []
+      const hemispheres = []
+      const seamTs = []
+      const poleTs = []
       const idx = []
       const af = this.anchorFrame
       const basis = af.basis
       const south = af.south
       const poleECEF = { x: 0, y: sign * R_EARTH, z: 0 }
-      const latStart = sign * MAX_MERC_LAT
-      const latEnd = sign * 90
 
-      for (let r = 0; r <= rings; r++) {
-        const lat = latStart + ((latEnd - latStart) * r) / rings
+      for (let r = 0; r <= totalRings; r++) {
+        let absLat
+        let seamT
+        if (r <= collarRings) {
+          const tCollar = r / collarRings
+          absLat = overlapLat + (MAX_MERC_LAT - overlapLat) * tCollar
+          seamT = tCollar
+        } else {
+          const tInner = (r - collarRings) / innerRings
+          absLat = MAX_MERC_LAT + (90 - MAX_MERC_LAT) * tInner
+          seamT = 1.0
+        }
+        const lat = sign * absLat
+        const poleT = clampJS((absLat - overlapLat) / (90 - overlapLat), 0, 1)
+        const elevM = sign > 0 ? 18 : 1800 + poleT * 800
+
         for (let s = 0; s <= segs; s++) {
           const lon = -180 + (360 * s) / segs
-          const p = latLonAltToECEF(lat, lon, sign > 0 ? 5 : 2200)
+          const p = latLonAltToECEF(lat, lon, elevM)
           const dx = p.x - poleECEF.x
           const dy = p.y - poleECEF.y
           const dz = p.z - poleECEF.z
@@ -286,6 +417,10 @@ export class RealEarthQuadtree {
           const ux = p.x / len,
             uy = p.y / len,
             uz = p.z / len
+          unitDirs.push(ux, uy, uz)
+          hemispheres.push(sign)
+          seamTs.push(seamT)
+          poleTs.push(poleT)
           nrms.push(
             ux * basis.east.x + uy * basis.east.y + uz * basis.east.z,
             ux * basis.up.x + uy * basis.up.y + uz * basis.up.z,
@@ -294,7 +429,7 @@ export class RealEarthQuadtree {
         }
       }
       const stride = segs + 1
-      for (let r = 0; r < rings; r++) {
+      for (let r = 0; r < totalRings; r++) {
         for (let s = 0; s < segs; s++) {
           const a = r * stride + s
           const b = a + 1
@@ -307,9 +442,15 @@ export class RealEarthQuadtree {
       const geo = new THREE.BufferGeometry()
       geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3))
       geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrms, 3))
+      geo.setAttribute('aUnitDir', new THREE.Float32BufferAttribute(unitDirs, 3))
+      geo.setAttribute('aHemisphere', new THREE.Float32BufferAttribute(hemispheres, 1))
+      geo.setAttribute('aSeamT', new THREE.Float32BufferAttribute(seamTs, 1))
+      geo.setAttribute('aPoleT', new THREE.Float32BufferAttribute(poleTs, 1))
       geo.setIndex(idx)
       const mesh = new THREE.Mesh(geo, mat)
+      mesh.name = sign > 0 ? 'ArcticPolarCap' : 'AntarcticPolarCap'
       mesh.frustumCulled = false
+      mesh.renderOrder = -2
       this.group.add(mesh)
       caps.push({ mesh, centerECEF: poleECEF })
     }

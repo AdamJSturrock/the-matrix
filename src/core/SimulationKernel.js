@@ -109,6 +109,8 @@ export class SimulationKernel {
         cities: true,
         atmosphere: true,
         clouds: true,
+        aurora: true,
+        audio: false,
         telemetry: true,
         horizonCulling: true,
         horizonDebug: false,
@@ -142,6 +144,12 @@ export class SimulationKernel {
         moonIllumination: 0.5,
         tideMeters: 0,
         tideRateMetersPerHr: 0,
+      },
+      aurora: {
+        kpIndex: 0,
+        stormScale: 'Quiet',
+        source: 'init',
+        active: false,
       },
       weather: {
         source: 'procedural',

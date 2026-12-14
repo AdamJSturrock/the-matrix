@@ -5,6 +5,7 @@ import { Hud } from './ui/Hud.js'
 
 // Core Living-World Subsystems (drop in a new folder under src/sim/<name>/ and register in one line!)
 import { AstronomySim } from './sim/astronomy/AstronomySim.js'
+import { AuroraSim } from './sim/astronomy/AuroraSim.js'
 import { PlanetSystem } from './sim/planet/PlanetSystem.js'
 import { WeatherSim } from './sim/weather/WeatherSim.js'
 import { RealCitySystem } from './sim/city/RealCitySystem.js'
@@ -13,6 +14,129 @@ import { WeedsHabitats } from './sim/flora/WeedsHabitats.js'
 import { ProcForest } from './sim/flora/ProcForest.js'
 import { LiveTelemetrySim } from './sim/telemetry/LiveTelemetrySim.js'
 import { CrowdSim } from './sim/agents/CrowdSim.js'
+import { AudioSim } from './sim/audio/AudioSim.js'
+
+const VALID_PRESETS = new Set(['street', 'valley', 'sky', 'leo', 'orbit'])
+const VALID_LENSES = new Set(['daylight', 'flir', 'nvg', 'radar'])
+const VALID_WEATHER = new Set(['live', 'clear', 'clouds', 'storm'])
+const URL_TOGGLE_DEFAULTS = {
+  water: true,
+  cities: true,
+  atmosphere: true,
+  clouds: true,
+  aurora: true,
+  telemetry: true,
+  horizonCulling: true,
+  horizonDebug: false,
+  agents: true,
+  inertialOrbit: true,
+}
+
+function parseFiniteParam(params, key) {
+  const raw = params.get(key)
+  if (raw === null || raw.trim() === '') return null
+  const num = Number(raw)
+  return Number.isFinite(num) ? num : null
+}
+
+function parseBoolParam(params, key) {
+  const raw = params.get(key)
+  if (raw === null) return null
+  const norm = raw.trim().toLowerCase()
+  if (norm === '1' || norm === 'true') return true
+  if (norm === '0' || norm === 'false') return false
+  return null
+}
+
+function applyUrlState(kernel, cameraRig, search = window.location.search) {
+  if (!search) return false
+  const params = new URLSearchParams(search)
+  const ws = kernel.worldState
+
+  const dateParam = params.get('date')
+  if (dateParam) {
+    const parsed = new Date(dateParam)
+    if (!Number.isNaN(parsed.getTime())) {
+      kernel.setSimDate(parsed)
+    }
+  }
+
+  const lat = parseFiniteParam(params, 'lat')
+  const lon = parseFiniteParam(params, 'lon')
+  const alt = parseFiniteParam(params, 'alt')
+  const yaw = parseFiniteParam(params, 'yaw')
+  const pitch = parseFiniteParam(params, 'pitch')
+  const preset = params.get('preset')?.trim().toLowerCase()
+
+  if (lat !== null || lon !== null || alt !== null) {
+    ws.planet.mode = 'real-earth'
+    const target = { immediate: true }
+    if (lat !== null) target.latDeg = lat
+    if (lon !== null) target.lonDeg = lon
+    if (alt !== null) target.altitude = alt
+    if (yaw !== null) target.yaw = yaw
+    if (pitch !== null) {
+      target.pitch = pitch
+    } else if (alt !== null && alt > 120_000) {
+      const spaceT = Math.max(0, Math.min(1, Math.log10(alt / 120_000) / 2.1))
+      target.pitch = -0.55 + (-1.5 - -0.55) * spaceT
+    }
+    cameraRig.flyTo(target)
+  } else if (preset && VALID_PRESETS.has(preset)) {
+    cameraRig.applyPreset(preset, true)
+  }
+
+  const lens = params.get('lens')?.trim().toLowerCase()
+  if (lens && VALID_LENSES.has(lens)) {
+    ws.visionLens = lens
+  }
+
+  const weather = params.get('weather')?.trim().toLowerCase()
+  if (weather && VALID_WEATHER.has(weather)) {
+    kernel.getSubsystem('weather')?.setWeatherPreset?.(weather)
+  }
+
+  for (const key of Object.keys(URL_TOGGLE_DEFAULTS)) {
+    const val = parseBoolParam(params, key)
+    if (val !== null) {
+      ws.toggles[key] = val
+    }
+  }
+
+  return true
+}
+
+function buildShareUrl(kernel, cameraRig) {
+  const ws = kernel.worldState
+  const lat = Number.isFinite(cameraRig.latDeg) ? cameraRig.latDeg : ws.camera.latDeg
+  const lon = Number.isFinite(cameraRig.lonDeg) ? cameraRig.lonDeg : ws.camera.lonDeg
+  const alt = Number.isFinite(cameraRig.altitude) ? cameraRig.altitude : ws.camera.altitude
+  const lens = VALID_LENSES.has(ws.visionLens) ? ws.visionLens : 'daylight'
+  const rawWeather = kernel.getSubsystem('weather')?.getWeatherPreset?.() || 'live'
+  const weather = VALID_WEATHER.has(rawWeather) ? rawWeather : 'live'
+
+  const params = new URLSearchParams()
+  params.set('lat', lat.toFixed(4))
+  params.set('lon', lon.toFixed(4))
+  params.set('alt', String(Math.max(1, Math.round(alt))))
+  params.set('lens', lens)
+  params.set('weather', weather)
+
+  if (ws.timeMode !== 'live' && ws.simDate instanceof Date && !Number.isNaN(ws.simDate.getTime())) {
+    params.set('date', ws.simDate.toISOString().replace(/\.\d{3}Z$/, 'Z'))
+  }
+
+  for (const [key, defaultVal] of Object.entries(URL_TOGGLE_DEFAULTS)) {
+    if (key in ws.toggles && Boolean(ws.toggles[key]) !== defaultVal) {
+      params.set(key, ws.toggles[key] ? '1' : '0')
+    }
+  }
+
+  const url = new URL(window.location.href)
+  url.search = params.toString()
+  url.hash = ''
+  return url.toString()
+}
 
 async function bootstrap() {
   const viewportEl = document.getElementById('viewport')
@@ -45,6 +169,7 @@ async function bootstrap() {
   const kernel = new SimulationKernel({ renderer, scene, camera })
   kernel
     .register(new AstronomySim())
+    .register(new AuroraSim())
     .register(new PlanetSystem())
     .register(new WeatherSim())
     .register(new RealCitySystem())
@@ -53,12 +178,15 @@ async function bootstrap() {
     .register(new ProcForest())
     .register(new LiveTelemetrySim())
     .register(new CrowdSim())
+    .register(new AudioSim())
 
   await kernel.init()
 
-  // Floating-origin Earth-to-Street camera rig & tactical HUD
+  // Floating-origin Earth-to-Street camera rig, URL permalink restore & tactical HUD
   const cameraRig = new CameraRig(camera, renderer.domElement, kernel)
-  const hud = new Hud(hudEl, kernel, cameraRig)
+  applyUrlState(kernel, cameraRig)
+  const getShareUrl = () => buildShareUrl(kernel, cameraRig)
+  const hud = new Hud(hudEl, kernel, cameraRig, { getShareUrl })
 
   // Expose clean scripting / MCP-ready telemetry & camera control API
   window.__THE_MATRIX__ = {
@@ -66,6 +194,7 @@ async function bootstrap() {
     cameraRig,
     hud,
     THREE,
+    getShareUrl,
     setLens(lensId) {
       return hud.setLens(lensId)
     },
@@ -165,6 +294,7 @@ async function bootstrap() {
           moonPhase: ws.astronomy.moonPhase,
           tideMeters: ws.astronomy.tideMeters,
         },
+        aurora: { ...ws.aurora },
         weather: {
           source: ws.weather.source,
           windSpeedMs: ws.weather.windSpeedMs,

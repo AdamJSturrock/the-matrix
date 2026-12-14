@@ -6,6 +6,7 @@ const LAYER_TOGGLES = [
   { key: 'cities', label: '3D Cities' },
   { key: 'atmosphere', label: 'Atmosphere' },
   { key: 'clouds', label: 'Clouds' },
+  { key: 'aurora', label: 'Aurora' },
   { key: 'telemetry', label: 'Telemetry' },
   { key: 'inertialOrbit', label: 'Inertial Spin' },
   { key: 'horizonCulling', label: 'Horizon Cull' },
@@ -51,15 +52,28 @@ function getUtcDayOfYear(date) {
   return Math.floor((current - start) / 86_400_000) + 1
 }
 
+function formatHazardBadge(entity) {
+  const raw = String(entity.category || entity.hazardType || entity.categoryId || '').toLowerCase()
+  if (raw.includes('fire')) return 'FIRE'
+  if (raw.includes('volcan')) return 'VOLC'
+  if (raw.includes('storm') || raw.includes('cyclone')) return 'STORM'
+  if (raw.includes('ice')) return 'ICE'
+  if (raw.includes('flood')) return 'FLOOD'
+  if (raw) return raw.slice(0, 6).toUpperCase()
+  return 'HAZARD'
+}
+
 /**
  * Sleek AAA Cinematic Fullscreen HUD bound directly to `SimulationKernel` & `CameraRig`.
  * Keeps 92%+ of the viewport pure uninterrupted 3D Real Earth with collapsible drawers.
  */
 export class Hud {
-  constructor(rootEl, kernel, cameraRig) {
+  constructor(rootEl, kernel, cameraRig, options = {}) {
     this.rootEl = rootEl
     this.kernel = kernel
     this.cameraRig = cameraRig
+    this._getShareUrl = typeof options.getShareUrl === 'function' ? options.getShareUrl : null
+    this._shareResetTimer = 0
     this._lastUpdateMs = 0
     this._entityFilter = 'all'
     this._drawers = { left: false, right: false }
@@ -216,12 +230,32 @@ export class Hud {
             <span class="metric-value" data-el="coords">--</span>
           </div>
           <span class="metric-sep"></span>
-          <div class="metric-chip">
+          <div class="metric-chip metric-utc" data-el="topbarUtcChip" title="Simulation Time (UTC)">
+            <span class="metric-value cyan" data-el="topbarUtc">--:--Z</span>
+          </div>
+          <span class="metric-sep metric-perf-sep"></span>
+          <div class="metric-chip metric-perf">
             <span class="metric-value accent" data-el="perf">60 FPS · 16ms</span>
           </div>
         </div>
 
         <div class="topbar-actions">
+          <button
+            class="drawer-toggle-btn topbar-audio-btn"
+            data-el="audioBtn"
+            aria-pressed="false"
+            title="Enable Ambient Procedural Audio"
+          >
+            <span class="btn-icon" data-el="audioIcon">🔇</span>
+          </button>
+          <button
+            class="drawer-toggle-btn topbar-share-btn"
+            data-el="shareBtn"
+            title="Copy shareable bookmark URL"
+          >
+            <span class="btn-icon" data-el="shareIcon">🔗</span>
+            <span data-el="shareLabel">Share</span>
+          </button>
           <button
             class="drawer-toggle-btn"
             data-drawer-toggle="left"
@@ -355,6 +389,7 @@ export class Hud {
               <button class="btn btn-compact" data-filter="ship">Sea</button>
               <button class="btn btn-compact" data-filter="satellite">Space</button>
               <button class="btn btn-compact" data-filter="quake">Quake</button>
+              <button class="btn btn-compact" data-filter="hazard">Hazard</button>
               <button class="btn btn-compact" data-filter="ground">Ground</button>
             </div>
             <div class="entity-list" data-el="entityList"></div>
@@ -438,6 +473,63 @@ export class Hud {
     // Restore HUD pill when in cinematic photo mode
     this._els.photoModePill?.addEventListener('click', () => {
       this.setPhotoMode(false)
+    })
+
+    // Ambient Audio mute-by-default toggle (unlocks WebAudio inside user gesture)
+    this._els.audioBtn?.addEventListener('click', () => {
+      const next = !ws.toggles.audio
+      ws.toggles.audio = next
+      const audioSim = this.kernel.getSubsystem('audio')
+      audioSim?.setEnabled?.(next)
+      this.kernel.events.emit('audio:toggled', { enabled: next })
+      this.refresh(true)
+    })
+
+    // Shareable URL permalink copy button (with history.replaceState fallback)
+    this._els.shareBtn?.addEventListener('click', async () => {
+      const shareUrl = this._getShareUrl
+        ? this._getShareUrl()
+        : window.__THE_MATRIX__?.getShareUrl?.() || window.location.href
+
+      let copied = false
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(shareUrl)
+          copied = true
+        }
+      } catch {
+        copied = false
+      }
+      if (!copied) {
+        try {
+          const tmp = document.createElement('textarea')
+          tmp.value = shareUrl
+          tmp.setAttribute('readonly', '')
+          tmp.style.position = 'fixed'
+          tmp.style.opacity = '0'
+          document.body.appendChild(tmp)
+          tmp.select()
+          copied = document.execCommand('copy')
+          tmp.remove()
+        } catch {
+          copied = false
+        }
+      }
+      try {
+        window.history.replaceState(null, '', shareUrl)
+      } catch {
+        // Ignore history restrictions in sandboxed iframes
+      }
+
+      if (this._els.shareLabel) {
+        this._els.shareLabel.textContent = '✓ Copied'
+      }
+      this._els.shareBtn.classList.add('copied')
+      clearTimeout(this._shareResetTimer)
+      this._shareResetTimer = setTimeout(() => {
+        if (this._els.shareLabel) this._els.shareLabel.textContent = 'Share'
+        this._els.shareBtn?.classList.remove('copied')
+      }, 1800)
     })
 
     // Time of Day slider
@@ -651,7 +743,7 @@ export class Hud {
       this._renderEntityList()
     })
 
-    // Entity Ride-Along / Earthquake Epicentre Fly-To selection
+    // Entity Ride-Along / Earthquake Epicentre & EONET Hazard Fly-To selection
     this._els.entityList.addEventListener('click', (e) => {
       const item = e.target.closest('[data-entity-id]')
       if (!item) return
@@ -667,6 +759,20 @@ export class Hud {
           lonDeg: entity.lonDeg,
           altitude: alt,
           pitch: -1.1,
+        })
+      } else if (entity && entity.kind === 'hazard') {
+        ws.planet.mode = 'real-earth'
+        const cat = String(entity.category || entity.hazardType || entity.categoryId || '').toLowerCase()
+        const alt = cat.includes('storm')
+          ? 420_000
+          : cat.includes('volcan')
+            ? 45_000
+            : 85_000
+        this.cameraRig.flyTo({
+          latDeg: entity.latDeg,
+          lonDeg: entity.lonDeg,
+          altitude: alt,
+          pitch: -0.95,
         })
       } else if (this.cameraRig.rideAlongId === id) {
         this.cameraRig.setRideAlong(null)
@@ -718,11 +824,13 @@ export class Hud {
           ? 'LOCKED'
           : e.kind === 'quake'
             ? `M${(e.mag ?? 3).toFixed(1)}`
-            : e.isLive
-              ? `LIVE`
-              : e.kind.slice(0, 3)
+            : e.kind === 'hazard'
+              ? formatHazardBadge(e)
+              : e.isLive
+                ? `LIVE`
+                : e.kind.slice(0, 3)
         return `
-          <button class="entity-item ${locked ? 'locked' : ''}" data-entity-id="${e.id}" title="${e.place || e.name}">
+          <button class="entity-item ${locked ? 'locked' : ''}" data-entity-id="${e.id}" title="${e.place || e.category || e.name}">
             <span class="entity-name">${e.name}</span>
             <span class="entity-kind kind-${e.kind}">${badgeText}</span>
           </button>`
@@ -743,7 +851,25 @@ export class Hud {
     if (this._els.backend) this._els.backend.textContent = ws.perf.backend
     if (this._els.altitude) this._els.altitude.textContent = formatAltitude(cam.altitude)
     if (this._els.coords) this._els.coords.textContent = formatLatLon(cam.latDeg, cam.lonDeg)
+    if (this._els.topbarUtc) {
+      const iso = ws.simDate.toISOString()
+      this._els.topbarUtc.textContent = iso.slice(11, 16) + 'Z'
+      if (this._els.topbarUtcChip) {
+        this._els.topbarUtcChip.title = `Simulation Time: ${iso.slice(0, 19).replace('T', ' ')} UTC`
+      }
+    }
     if (this._els.perf) this._els.perf.textContent = `${ws.perf.fps} FPS · ${ws.perf.frameMs}ms`
+    if (this._els.audioBtn) {
+      const audioOn = Boolean(ws.toggles.audio)
+      this._els.audioBtn.classList.toggle('active', audioOn)
+      this._els.audioBtn.setAttribute('aria-pressed', String(audioOn))
+      this._els.audioBtn.title = audioOn
+        ? 'Mute Ambient Procedural Audio'
+        : 'Enable Ambient Procedural Audio'
+      if (this._els.audioIcon) {
+        this._els.audioIcon.textContent = audioOn ? '🔊' : '🔇'
+      }
+    }
 
     // Drawer environment readouts
     if (this._els.tide) {

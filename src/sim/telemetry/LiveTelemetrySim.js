@@ -15,6 +15,7 @@ import { LivePublicFeedsAdapter } from './adapters/LivePublicFeeds.js'
 
 const MAX_BEACONS = 96
 const MAX_QUAKES = 32
+const MAX_HAZARDS = 32
 const GROUND_HIDE_ALT_M = 35_000
 
 const DOMAIN_COLORS = {
@@ -25,6 +26,7 @@ const DOMAIN_COLORS = {
   quakeLow: new THREE.Color(0xfb923c), // amber-coral M2.5-3.9 seismic pulse
   quakeMid: new THREE.Color(0xf87171), // coral-red M4.0-5.4 seismic pulse
   quakeHigh: new THREE.Color(0xf43f5e), // crimson M5.5+ seismic pulse
+  hazard: new THREE.Color(0xf97316), // fiery orange-amber NASA EONET wildfires/volcanoes/storms
   ground: new THREE.Color(0xf472b6), // magenta local convoy / rovers
 }
 
@@ -196,13 +198,49 @@ function buildSeismicRingGeometry() {
 }
 
 /**
+ * Build a flat pulsing diamond beacon ring BufferGeometry lying in XZ (normal +Y)
+ * for NASA EONET live natural hazards (wildfires, volcanoes, severe storms, ice).
+ */
+function buildHazardDiamondRingGeometry() {
+  const outerDiamond = new THREE.RingGeometry(0.7, 1.0, 4)
+  outerDiamond.rotateX(-Math.PI / 2)
+  const innerCore = new THREE.CircleGeometry(0.32, 4)
+  innerCore.rotateX(-Math.PI / 2)
+
+  const parts = [outerDiamond.toNonIndexed(), innerCore.toNonIndexed()]
+  outerDiamond.dispose()
+  innerCore.dispose()
+
+  let totalVerts = 0
+  for (const g of parts) totalVerts += g.attributes.position.count
+
+  const positions = new Float32Array(totalVerts * 3)
+  const normals = new Float32Array(totalVerts * 3)
+  let offset = 0
+  for (const g of parts) {
+    const pos = g.attributes.position.array
+    const nrm = g.attributes.normal.array
+    positions.set(pos, offset)
+    normals.set(nrm, offset)
+    offset += pos.length
+    g.dispose()
+  }
+
+  const merged = new THREE.BufferGeometry()
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
+  return merged
+}
+
+/**
  * LiveTelemetrySim:
- *  - Multi-domain live & simulated entity tracker across 5 domains:
- *      1. Aircraft (Real Live OpenSky ADS-B ±4° around camera + global great-circle corridors)
+ *  - Multi-domain live & simulated entity tracker across 6 domains:
+ *      1. Aircraft (Optional proxied ADS-B ±4° around camera + global great-circle corridors)
  *      2. Ships (AIS maritime vessels along global chokepoints & shipping lanes)
  *      3. Orbital Satellites (Real Live ISS via WhereTheISS.at + Keplerian constellations)
  *      4. Seismic Epicentres (Real Live USGS M2.5+ Earthquakes rendered as pulsing globe rings)
- *      5. Ground Vehicles (Local valley convoy & rovers — cleanly hidden above 35 km altitude)
+ *      5. Natural Hazards (Real Live NASA EONET v3 Wildfires, Volcanoes & Storms as pulsing diamond beacons)
+ *      6. Ground Vehicles (Local valley convoy & rovers — cleanly hidden above 35 km altitude)
  */
 export class LiveTelemetrySim extends Subsystem {
   constructor() {
@@ -211,6 +249,7 @@ export class LiveTelemetrySim extends Subsystem {
     this._liveAircraft = []
     this._fallbackQuakes = []
     this._liveQuakes = []
+    this._hazards = []
     this._entities = []
     this._entityMap = new Map()
     this._feedAdapters = []
@@ -219,6 +258,7 @@ export class LiveTelemetrySim extends Subsystem {
 
     this._beaconMesh = null
     this._quakeMesh = null
+    this._hazardMesh = null
     this._orbitLinesGroup = null
     this._issOrbitLine = null
 
@@ -230,6 +270,7 @@ export class LiveTelemetrySim extends Subsystem {
     this._unitY = new THREE.Vector3(0, 1, 0)
     this._lookMat = new THREE.Matrix4()
     this._quakeQuat = new THREE.Quaternion()
+    this._hazardQuat = new THREE.Quaternion()
   }
 
   /**
@@ -252,10 +293,11 @@ export class LiveTelemetrySim extends Subsystem {
     this._rebuildEntityRegistry()
     this._buildVisuals(ctx.roots.telemetryRoot, ctx.roots.planetRoot)
 
-    // Register real zero-API-key live public feeds (USGS + ISS + OpenSky)
+    // Register real zero-API-key, zero-CORS live public feeds (USGS + ISS + NASA EONET + optional ADS-B proxy)
     this._publicFeeds = new LivePublicFeedsAdapter({
       onQuakes: (quakes) => this._handleLiveQuakes(quakes),
       onIss: (fix) => this._handleLiveIss(fix),
+      onHazards: (hazards) => this._handleLiveHazards(hazards),
       onAircraft: (aircraft) => this._handleLiveAircraft(aircraft),
     })
     this.registerFeedAdapter(this._publicFeeds)
@@ -414,7 +456,7 @@ export class LiveTelemetrySim extends Subsystem {
   _rebuildEntityRegistry() {
     const activeQuakes = this._liveQuakes.length > 0 ? this._liveQuakes : this._fallbackQuakes
 
-    // Order: Satellites, Live OpenSky Aircraft, Global Corridor Aircraft, Ships, Quakes, Ground
+    // Order: Satellites, Live ADS-B Aircraft, Global Corridor Aircraft, Ships, Quakes, Hazards, Ground
     const next = []
     for (const e of this._baseEntities) {
       if (e.kind === 'satellite') next.push(e)
@@ -424,6 +466,7 @@ export class LiveTelemetrySim extends Subsystem {
       if (e.kind === 'aircraft' || e.kind === 'ship') next.push(e)
     }
     for (const q of activeQuakes) next.push(q)
+    for (const h of this._hazards) next.push(h)
     for (const e of this._baseEntities) {
       if (e.kind === 'ground') next.push(e)
     }
@@ -442,6 +485,16 @@ export class LiveTelemetrySim extends Subsystem {
     this._liveQuakes = quakes.map((q) => ({
       ...q,
       ecef: latLonAltToECEF(q.latDeg, q.lonDeg, q.altitude ?? 250),
+    }))
+    this._rebuildEntityRegistry()
+  }
+
+  _handleLiveHazards(hazards) {
+    this._hazards = hazards.map((h) => ({
+      ...h,
+      kind: 'hazard',
+      domain: 'hazard',
+      ecef: latLonAltToECEF(h.latDeg, h.lonDeg, h.altitude ?? 500),
     }))
     this._rebuildEntityRegistry()
   }
@@ -526,6 +579,25 @@ export class LiveTelemetrySim extends Subsystem {
     this._quakeMesh.count = 0
     telemetryRoot.add(this._quakeMesh)
 
+    // 2b. Pulsing diamond beacon rings instanced mesh (NASA EONET Live Natural Hazards)
+    const hazardGeo = buildHazardDiamondRingGeometry()
+    const hazardMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+    })
+    this._hazardMesh = new THREE.InstancedMesh(hazardGeo, hazardMat, MAX_HAZARDS)
+    this._hazardMesh.name = 'LiveHazardBeaconRings'
+    this._hazardMesh.frustumCulled = false
+    for (let i = 0; i < MAX_HAZARDS; i++) {
+      this._hazardMesh.setColorAt(i, DOMAIN_COLORS.hazard)
+    }
+    if (this._hazardMesh.instanceColor) this._hazardMesh.instanceColor.needsUpdate = true
+    this._hazardMesh.count = 0
+    telemetryRoot.add(this._hazardMesh)
+
     // 3. Crisp glowing orbital rings in ECEF planetRoot for every tracked satellite
     this._orbitLinesGroup = new THREE.Group()
     this._orbitLinesGroup.name = 'SatelliteOrbitRings'
@@ -564,6 +636,7 @@ export class LiveTelemetrySim extends Subsystem {
     let ship = 0
     let satellite = 0
     let quake = 0
+    let hazard = 0
     let ground = 0
 
     for (const e of this._entities) {
@@ -613,6 +686,11 @@ export class LiveTelemetrySim extends Subsystem {
         if (!e.ecef) {
           e.ecef = latLonAltToECEF(e.latDeg, e.lonDeg, e.altitude ?? 250)
         }
+      } else if (e.kind === 'hazard' || e.domain === 'hazard') {
+        hazard++
+        if (!e.ecef) {
+          e.ecef = latLonAltToECEF(e.latDeg, e.lonDeg, e.altitude ?? 500)
+        }
       } else if (e.kind === 'ground') {
         ground++
         const omega = e.speedMs / Math.max(60, (e.radiusX + e.radiusZ) * 0.5)
@@ -636,7 +714,7 @@ export class LiveTelemetrySim extends Subsystem {
       adapter.poll?.(dt, worldState)
     }
 
-    worldState.telemetry.counts = { aircraft, ship, satellite, quake, ground }
+    worldState.telemetry.counts = { aircraft, ship, satellite, quake, hazard, ground }
     worldState.telemetry.feedStatus = this.getLiveFeedStatus()
   }
 
@@ -648,6 +726,7 @@ export class LiveTelemetrySim extends Subsystem {
     const visible = worldState.toggles.telemetry
     this._beaconMesh.visible = visible
     this._quakeMesh.visible = visible
+    this._hazardMesh.visible = visible
     this._orbitLinesGroup.visible = visible && worldState.camera.altitude > 18_000
     if (!visible) return
 
@@ -659,6 +738,7 @@ export class LiveTelemetrySim extends Subsystem {
 
     let beaconIdx = 0
     let quakeIdx = 0
+    let hazardIdx = 0
 
     for (let i = 0; i < this._entities.length; i++) {
       const e = this._entities[i]
@@ -690,6 +770,32 @@ export class LiveTelemetrySim extends Subsystem {
           mag >= 5.5 ? DOMAIN_COLORS.quakeHigh : mag >= 4.0 ? DOMAIN_COLORS.quakeMid : DOMAIN_COLORS.quakeLow
         this._quakeMesh.setColorAt(quakeIdx, qColor)
         quakeIdx++
+        continue
+      }
+
+      if (e.kind === 'hazard' || e.domain === 'hazard') {
+        if (hazardIdx >= MAX_HAZARDS) continue
+        af.ecefToCameraRel(e.ecef, camECEF, this._tmpPos)
+        const dist = this._tmpPos.length()
+        const enu = computeENUBasis(e.latDeg, e.lonDeg)
+        af.ecefDirToScene(enu.up, this._tmpUp).normalize()
+
+        // Lift diamond beacon slightly above terrain surface along local zenith to prevent z-fighting
+        const lift = Math.max(450, dist * 0.0014)
+        this._tmpPos.addScaledVector(this._tmpUp, lift)
+
+        const pulse = 0.84 + 0.34 * (0.5 + 0.5 * Math.sin(realSec * 3.6 + hazardIdx * 1.05))
+        const diamondScale = clamp(Math.max(1_800, dist * 0.0155) * pulse, 1_500, 390_000)
+
+        this._hazardQuat.setFromUnitVectors(this._unitY, this._tmpUp)
+        this._dummy.position.copy(this._tmpPos)
+        this._dummy.quaternion.copy(this._hazardQuat)
+        this._dummy.scale.setScalar(diamondScale)
+        this._dummy.updateMatrix()
+
+        this._hazardMesh.setMatrixAt(hazardIdx, this._dummy.matrix)
+        this._hazardMesh.setColorAt(hazardIdx, DOMAIN_COLORS.hazard)
+        hazardIdx++
         continue
       }
 
@@ -749,6 +855,10 @@ export class LiveTelemetrySim extends Subsystem {
     this._quakeMesh.count = quakeIdx
     this._quakeMesh.instanceMatrix.needsUpdate = true
     if (this._quakeMesh.instanceColor) this._quakeMesh.instanceColor.needsUpdate = true
+
+    this._hazardMesh.count = hazardIdx
+    this._hazardMesh.instanceMatrix.needsUpdate = true
+    if (this._hazardMesh.instanceColor) this._hazardMesh.instanceColor.needsUpdate = true
   }
 
   getTelemetry() {
@@ -756,10 +866,12 @@ export class LiveTelemetrySim extends Subsystem {
     const lockId = this.ctx?.worldState.camera.rideAlongId
     const locked = lockId ? this._entityMap.get(lockId) : null
     if (!c) return {}
+    const eonetLive = Boolean(this._publicFeeds?.status?.eonet?.live)
     return {
       Feeds: this.getLiveFeedStatus(),
       'Air / Sea': `${c.aircraft} ADS-B · ${c.ship} AIS`,
       'Space / Quake': `${c.satellite} Orbits · ${c.quake ?? 0} Quakes`,
+      Hazards: `${c.hazard ?? 0} ${eonetLive ? 'EONET Live' : 'Hotspots'}`,
       'Ground Rovers': `${c.ground} local`,
       'Ride-Along': locked ? `${locked.name}` : 'Free Camera',
     }
@@ -773,6 +885,8 @@ export class LiveTelemetrySim extends Subsystem {
     this._beaconMesh?.material.dispose()
     this._quakeMesh?.geometry.dispose()
     this._quakeMesh?.material.dispose()
+    this._hazardMesh?.geometry.dispose()
+    this._hazardMesh?.material.dispose()
     this._orbitLinesGroup?.traverse((obj) => {
       if (obj.isLine) {
         obj.geometry.dispose()
