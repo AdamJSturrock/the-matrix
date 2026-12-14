@@ -5,11 +5,14 @@ import {
   clamp,
   dot,
   float,
+  floor,
+  fract,
   max,
   mix,
   normalize,
   positionWorld,
   pow,
+  sin,
   smoothstep,
   texture,
   uniform,
@@ -20,6 +23,50 @@ import {
 import { DEG2RAD, R_EARTH, clamp as clampJS, ecefToLatLonAlt, latLonAltToECEF } from '../../core/constants.js'
 
 const MAX_MERC_LAT = 85.05112878
+const MAX_DEM_ZOOM = 14
+const MICRO_WRAP_METERS = 256.0
+
+/** Fast periodic 3D sin/fract value noise (zero textures, zero camera swimming, zero tile seams) */
+const hash3Periodic = Fn(([c, period]) => {
+  const w = c.sub(floor(c.div(period)).mul(period))
+  return fract(sin(dot(w, vec3(127.1, 311.7, 74.7))).mul(43758.5453))
+})
+
+const valueNoise3Periodic = Fn(([p, period]) => {
+  const i = floor(p)
+  const f = fract(p)
+  const u = f.mul(f).mul(float(3.0).sub(f.mul(2.0)))
+  const n000 = hash3Periodic(i.add(vec3(0.0, 0.0, 0.0)), period)
+  const n100 = hash3Periodic(i.add(vec3(1.0, 0.0, 0.0)), period)
+  const n010 = hash3Periodic(i.add(vec3(0.0, 1.0, 0.0)), period)
+  const n110 = hash3Periodic(i.add(vec3(1.0, 1.0, 0.0)), period)
+  const n001 = hash3Periodic(i.add(vec3(0.0, 0.0, 1.0)), period)
+  const n101 = hash3Periodic(i.add(vec3(1.0, 0.0, 1.0)), period)
+  const n011 = hash3Periodic(i.add(vec3(0.0, 1.0, 1.0)), period)
+  const n111 = hash3Periodic(i.add(vec3(1.0, 1.0, 1.0)), period)
+  return mix(
+    mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+    mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+    u.z,
+  )
+})
+
+/** Multi-frequency procedural micro-detail blended in smoothly below 750 m camera distance */
+const sampleMicroDetail = Fn(([wPos, camDist]) => {
+  const fadeCoarse = float(1.0).sub(smoothstep(160.0, 750.0, camDist))
+  const fadeMed = float(1.0).sub(smoothstep(45.0, 260.0, camDist))
+  const fadeFine = float(1.0).sub(smoothstep(8.0, 55.0, camDist))
+
+  const nCoarse = valueNoise3Periodic(wPos.mul(0.25), float(64.0)).sub(0.5)
+  const nMed = valueNoise3Periodic(wPos.mul(1.0), float(256.0)).sub(0.5)
+  const nFine = valueNoise3Periodic(wPos.mul(4.0), float(1024.0)).sub(0.5)
+
+  return nCoarse
+    .mul(0.45)
+    .mul(fadeCoarse)
+    .add(nMed.mul(0.35).mul(fadeMed))
+    .add(nFine.mul(0.25).mul(fadeFine))
+})
 
 /** Convert Web-Mercator tile (z, tx, ty) normalized coordinates (u, v) in [0,1] -> geodetic (latDeg, lonDeg) */
 function tileUVToLatLon(z, tx, ty, u, v) {
@@ -124,11 +171,22 @@ function sampleDemBilinear(dem, u, v) {
   return (h00 + (h10 - h00) * tx) * (1 - ty) + (h01 + (h11 - h01) * tx) * ty
 }
 
+/** Sample elevation (m) for tile (z, tx, ty) at (u, v), mapping exact sub-quadrant when z > MAX_DEM_ZOOM */
+function sampleTileDem(dem, z, tx, ty, u, v) {
+  if (!dem) return 0
+  if (z <= MAX_DEM_ZOOM) return sampleDemBilinear(dem, u, v)
+  const shift = z - MAX_DEM_ZOOM
+  const subDiv = 1 << shift
+  const subX = tx & (subDiv - 1)
+  const subY = ty & (subDiv - 1)
+  return sampleDemBilinear(dem, (subX + u) / subDiv, (subY + v) / subDiv)
+}
+
 /**
  * RealEarthQuadtree — Google-Earth-Style Streaming Spherical Earth (`R_EARTH = 6,371 km`)!
  *
  * Streams REAL Earth data directly onto the 6,371 km 3D sphere with ZERO API keys:
- *  1. Real Global Satellite Photography (`ArcGIS World_Imagery`, down to street rooftops!)
+ *  1. Real Global Satellite Photography (`ArcGIS World_Imagery`, down to 0.5 m/px street rooftops!)
  *  2. Real Global 3D Topography & Ocean Bathymetry (`AWS Mapzen Terrarium` PNG DEMs!)
  *  3. Float64 Relative-To-Eye (RTE) tile centers -> 0.0001 mm precision from 12,500 km Orbit to 1.7 m Street!
  *  4. ZERO weird distance fog — true Google Earth razor-sharp clarity at every altitude!
@@ -140,10 +198,10 @@ export class RealEarthQuadtree {
     parent,
     anchorFrame,
     minZoom = 2,
-    maxZoom = 15,
-    gridRes = 24,
-    maxConcurrentFetches = 12,
-    maxCacheSize = 340,
+    maxZoom = 18,
+    gridRes = 28,
+    maxConcurrentFetches = 24,
+    maxCacheSize = 520,
   }) {
     this.parent = parent
     this.anchorFrame = anchorFrame
@@ -166,6 +224,7 @@ export class RealEarthQuadtree {
     this._uTideMeters = uniform(0)
     this._uCamAlt = uniform(140)
     this._uTime = uniform(0)
+    this._uCamOffsetMod = uniform(new THREE.Vector3(0, 0, 0))
 
     this._tiles = new Map() // key `${z}/${x}/${y}` -> TileRecord
     this._fetchQueue = []
@@ -284,12 +343,25 @@ export class RealEarthQuadtree {
         tShelf,
       )
       const dryReveal = float(1.0).sub(this._uWaterVisible).mul(isSubmerged)
-      return mix(satRgb, bathyCol, dryReveal)
+      const baseRgb = mix(satRgb, bathyCol, dryReveal)
+
+      // GPU Procedural Micro-PBR Surface Detail (blended smoothly as camDist < 750 m -> ±9% crisp land micro-contrast!)
+      const camDist = positionWorld.length()
+      const wPos = positionWorld.add(this._uCamOffsetMod)
+      const micro = sampleMicroDetail(wPos, camDist)
+      const isSea = smoothstep(0.6, -2.5, elev).mul(this._uWaterVisible)
+      const isLand = float(1.0).sub(isSea)
+      const albedoMod = float(1.0).add(clamp(micro.mul(0.24), -0.09, 0.09).mul(isLand))
+      return baseRgb.mul(albedoMod)
     })()
 
     mat.roughnessNode = Fn(() => {
       const isSea = smoothstep(1.0, -2.5, vElev).mul(this._uWaterVisible)
-      return mix(float(0.88), float(0.24), isSea)
+      const camDist = positionWorld.length()
+      const wPos = positionWorld.add(this._uCamOffsetMod)
+      const micro = sampleMicroDetail(wPos, camDist)
+      const landRough = clamp(float(0.85).sub(micro.mul(0.34)), 0.62, 0.98)
+      return mix(landRough, float(0.24), isSea)
     })()
 
     // Daylight sky fill + REAL NASA GIBS VIIRS Night Lights + solar terminator glow + ocean glint
@@ -345,7 +417,7 @@ export class RealEarthQuadtree {
     const totalVerts = mainCount + stride * 4
 
     const midLL = tileUVToLatLon(z, tx, ty, 0.5, 0.5)
-    const rawCenterElev = dem ? sampleDemBilinear(dem, 0.5, 0.5) : 0
+    const rawCenterElev = dem ? sampleTileDem(dem, z, tx, ty, 0.5, 0.5) : 0
     const centerElev = waterVisible ? Math.max(tideM, rawCenterElev) : rawCenterElev
     const centerECEF = latLonAltToECEF(midLL.latDeg, midLL.lonDeg, centerElev)
 
@@ -373,7 +445,7 @@ export class RealEarthQuadtree {
         const u = i / N
         const idx = j * stride + i
         const { latDeg, lonDeg } = tileUVToLatLon(z, tx, ty, u, v)
-        const trueElev = dem ? sampleDemBilinear(dem, u, v) : 0
+        const trueElev = dem ? sampleTileDem(dem, z, tx, ty, u, v) : 0
         gridElev[idx] = trueElev
         elevs[idx] = trueElev
 
@@ -454,7 +526,7 @@ export class RealEarthQuadtree {
 
     // 4 Crack-hiding radial skirts (tight drop at z>=12 prevents dark riverbank shadows; deep drop seals canyon cliffs!)
     const tileArcM = (2 * Math.PI * R_EARTH) / (1 << z)
-    const skirtDrop = z >= 12 ? clampJS(tileArcM * 0.018, 14, 55) : clampJS(tileArcM * 0.055, 50, 110_000)
+    const skirtDrop = z >= 12 ? clampJS(tileArcM * 0.018, 6, 55) : clampJS(tileArcM * 0.055, 50, 110_000)
     const writeSkirt = (edgeFn, off) => {
       for (let k = 0; k <= N; k++) {
         const src = edgeFn(k)
@@ -555,12 +627,15 @@ export class RealEarthQuadtree {
     const satUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${ty}/${tx}?blankTile=false`
     const eoxFallbackUrl = `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2021_3857/default/GoogleMapsCompatible/${z}/${ty}/${tx}.jpg`
 
-    // AWS Terrarium supports z = 0..15 globally (clamp z to 14 for ultra-fast crisp DEMs!)
-    const demZ = Math.min(z, 14)
+    // AWS Terrarium supports z = 0..15 globally (clamp to MAX_DEM_ZOOM=14 and reuse cached z14 DEM for z15..z18!)
+    const demZ = Math.min(z, MAX_DEM_ZOOM)
     const demShift = z - demZ
     const demX = tx >> demShift
     const demY = ty >> demShift
-    const demUrl = `https://elevation-tiles-prod.s3.amazonaws.com/terrarium/${demZ}/${demX}/${demY}.png`
+    const cachedParentDem = demShift > 0 ? this._tiles.get(`${demZ}/${demX}/${demY}`)?.dem ?? null : null
+    const demUrl = cachedParentDem
+      ? null
+      : `https://elevation-tiles-prod.s3.amazonaws.com/terrarium/${demZ}/${demX}/${demY}.png`
 
     // Real NASA GIBS VIIRS Night Lights (levels 0..5 globally — 500m/px native res, saves 33% HTTP calls at z6..z8!)
     const fetchNight = z <= 5
@@ -569,22 +644,19 @@ export class RealEarthQuadtree {
       : null
 
     try {
-      // First-wins CDN race at regional zooms (z<=10): fire Esri + EOX in parallel and take whichever responds fastest!
-      // At street zooms (z>=11), Esri has full rooftop resolution; fall back to EOX if Esri fails or times out.
+      // Always fetch Esri World_Imagery primary for 100% consistent crisp aerial tone & sharpness at all zooms;
+      // use EOX Sentinel-2 strictly as fallback if Esri fails.
       const fetchOk = (url) =>
         fetch(url, { mode: 'cors', credentials: 'omit' }).then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`)
           return r
         })
 
-      const satPromise =
-        z <= 10
-          ? Promise.any([fetchOk(satUrl), fetchOk(eoxFallbackUrl)]).catch(() => null)
-          : fetchOk(satUrl).catch(() => fetchOk(eoxFallbackUrl).catch(() => null))
+      const satPromise = fetchOk(satUrl).catch(() => fetchOk(eoxFallbackUrl).catch(() => null))
 
       const [satRes, demRes, nightRes] = await Promise.all([
         satPromise,
-        fetch(demUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null),
+        demUrl ? fetch(demUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null) : Promise.resolve(null),
         nightUrl ? fetch(nightUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null) : Promise.resolve(null),
       ])
       if (!satRes) throw new Error('SAT fetch failed')
@@ -592,8 +664,8 @@ export class RealEarthQuadtree {
       const satBlob = await satRes.blob()
       const satBitmap = await createImageBitmap(satBlob)
 
-      let dem = null
-      if (demRes && demRes.ok) {
+      let dem = cachedParentDem
+      if (!dem && demRes && demRes.ok) {
         try {
           const demBlob = await demRes.blob()
           const demBitmap = await createImageBitmap(demBlob)
@@ -643,7 +715,7 @@ export class RealEarthQuadtree {
       satTex.minFilter = THREE.LinearMipmapLinearFilter
       satTex.magFilter = THREE.LinearFilter
       satTex.generateMipmaps = true
-      satTex.anisotropy = 8
+      satTex.anisotropy = 16
       satTex.needsUpdate = true
 
       const waterOn = this._lastWaterState
@@ -652,6 +724,7 @@ export class RealEarthQuadtree {
       const mat = this._createTileMaterial(satTex, nightTex)
       const mesh = new THREE.Mesh(geo, mat)
       mesh.frustumCulled = false
+      mesh.receiveShadow = z >= 13
       mesh.visible = false
       this.group.add(mesh)
 
@@ -684,7 +757,7 @@ export class RealEarthQuadtree {
       if (rec && rec.status === 'ready' && rec.dem) {
         const u = fx - Math.floor(fx)
         const v = fy - Math.floor(fy)
-        return sampleDemBilinear(rec.dem, u, v)
+        return sampleTileDem(rec.dem, z, tx, ty, u, v)
       }
     }
     return 0
@@ -747,7 +820,15 @@ export class RealEarthQuadtree {
     const camDirZ = camECEF.z / camR
     const cosHorizon = R_EARTH / Math.max(R_EARTH + 1, camR)
 
-    // Camera forward vector in ECEF so tiles right in front of the viewer stream to z14-z15 FIRST!
+    // World-locked camera offset modulo 256 m so GPU procedural micro-PBR noise never swims when moving
+    const camLocal = worldState.camera.localPos || this.anchorFrame.ecefToLocalMeters(camECEF)
+    this._uCamOffsetMod.value.set(
+      camLocal.x - Math.floor(camLocal.x / MICRO_WRAP_METERS) * MICRO_WRAP_METERS,
+      camLocal.y - Math.floor(camLocal.y / MICRO_WRAP_METERS) * MICRO_WRAP_METERS,
+      camLocal.z - Math.floor(camLocal.z / MICRO_WRAP_METERS) * MICRO_WRAP_METERS,
+    )
+
+    // Camera forward vector in ECEF so tiles right in front of the viewer stream to z16-z18 FIRST!
     const lookScene = this._tmpLookScene || (this._tmpLookScene = new THREE.Vector3())
     const camFwdECEF = this._tmpFwdECEF || (this._tmpFwdECEF = new THREE.Vector3())
     if (worldState.camera.lookDirECEF) {
@@ -760,6 +841,10 @@ export class RealEarthQuadtree {
       lookScene.set(0, 0, -1)
       camFwdECEF.set(-camDirX, -camDirY, -camDirZ)
     }
+
+    const camGroundElev = worldState.camera.altitude < 12_000
+      ? Math.max(0, this.sampleRealElevation(worldState.camera.latDeg, worldState.camera.lonDeg))
+      : 0
 
     for (const rec of this._tiles.values()) {
       if (rec.mesh) rec.mesh.visible = false
@@ -776,7 +861,11 @@ export class RealEarthQuadtree {
 
     const traverse = (z, tx, ty) => {
       const midLL = tileUVToLatLon(z, tx, ty, 0.5, 0.5)
-      const cECEF = latLonAltToECEF(midLL.latDeg, midLL.lonDeg, 0)
+      const existing = z >= 12 ? this._tiles.get(`${z}/${tx}/${ty}`) : null
+      const cECEF =
+        existing && existing.status === 'ready'
+          ? existing.centerECEF
+          : latLonAltToECEF(midLL.latDeg, midLL.lonDeg, z >= 12 ? camGroundElev : 0)
       const rLen = Math.hypot(cECEF.x, cECEF.y, cECEF.z) || R_EARTH
       const ux = cECEF.x / rLen
       const uy = cECEF.y / rLen
@@ -797,21 +886,21 @@ export class RealEarthQuadtree {
       const cosLat = Math.max(0.22, Math.cos(midLL.latDeg * DEG2RAD))
       const tileSpanM = ((2 * Math.PI * R_EARTH) / n) * cosLat
 
-      // View-cone alignment: prioritize tiles RIGHT IN FRONT OF THE CAMERA so z14-z15 arrives in <1.5s!
+      // View-cone alignment: prioritize tiles RIGHT IN FRONT OF THE CAMERA so z16-z18 arrives fast!
       const viewDot = (vx * camFwdECEF.x + vy * camFwdECEF.y + vz * camFwdECEF.z) / dist
       const inFront = viewDot > -0.15 || dist < tileSpanM * 1.45
       const viewPenalty = viewDot > 0.35 ? 0.35 : viewDot > -0.05 ? 1.0 : 4.5
 
-      // Priority: minZoom global base first, then closest-in-view tiles drill straight down to z15!
+      // Priority: minZoom global base first, then closest-in-view tiles drill straight down to z18!
       const priority =
         z === this.minZoom
-          ? dist * 0.00001
-          : 100 + (dist / Math.max(400, tileSpanM)) * 400 * viewPenalty + z * 18
+          ? -3000 + dist * 0.00001
+          : 100 + (dist / Math.max(120, tileSpanM)) * 400 * viewPenalty + z * 18
 
       const rec = this._requestTile(z, tx, ty, priority)
 
-      // Only subdivide tiles in front of the camera (or directly underneath) to avoid wasting HTTP slots behind us!
-      const splitMult = viewDot > 0.35 ? 2.35 : viewDot > 0.0 ? 1.8 : 1.25
+      // Generous split multiplier (2.65 in front of camera) so looked-at ground ALWAYS upgrades to crisp z16-z18!
+      const splitMult = viewDot > 0.3 ? 2.65 : viewDot > -0.05 ? 1.95 : 1.3
       const wantSplit = z < this.maxZoom && inFront && dist < tileSpanM * splitMult
       if (wantSplit) {
         const cz = z + 1
@@ -847,29 +936,68 @@ export class RealEarthQuadtree {
       }
     }
 
-    // Exact Quadtree-Aligned Parallel Pre-Warmer:
-    // Project focus point ahead along camera sightline (where the user is actually looking!)
-    // and request ALL 4 exact quadtree siblings (px*2..+1, py*2..+1) at EVERY zoom level z=3..idealZ
-    // simultaneously -> drills straight to razor-sharp z14 satellite + DEM in ONE HTTP/2 burst!
-    const camAlt = Math.max(10, worldState.camera.altitude)
-    if (camAlt < 120_000) {
-      const lookAheadDist = Math.min(camAlt * 1.65, 25_000)
-      const focusGeo = ecefToLatLonAlt({
-        x: camECEF.x + camFwdECEF.x * lookAheadDist,
-        y: camECEF.y + camFwdECEF.y * lookAheadDist,
-        z: camECEF.z + camFwdECEF.z * lookAheadDist,
-      })
-      const focusLat = focusGeo.latDeg
-      const focusLon = focusGeo.lonDeg
-      const idealZ = clampJS(Math.round(Math.log2(40_000_000 / (camAlt * 2.2))), this.minZoom + 1, this.maxZoom)
+    // Analytical Camera-Sightline Pre-Warmer:
+    // Intersect camera view ray (camECEF, camFwdECEF) with Earth sphere to find exact crosshair ground target (hitLat, hitLon)
+    // (fallback to look-ahead if looking at sky) and warm ALL 4 exact 2x2 quadtree siblings at EVERY zoom up to idealZ (z16-z18)!
+    const camAlt = Math.max(1.5, worldState.camera.altitude)
+    if (camAlt < 180_000) {
+      const hitRadius = Math.min(R_EARTH + camGroundElev, camR - 0.5)
+      const b = camECEF.x * camFwdECEF.x + camECEF.y * camFwdECEF.y + camECEF.z * camFwdECEF.z
+      const c = (camR - hitRadius) * (camR + hitRadius)
+      const disc = b * b - c
 
-      // Warm BOTH camera-underfoot AND look-ahead focus quadtree sibling chains!
+      let hitLat
+      let hitLon
+      let hitDist = Math.min(Math.max(camAlt * 1.65, 80), 25_000)
+      let hasSphereHit = false
+      if (disc >= 0) {
+        const sqrtDisc = Math.sqrt(disc)
+        const t1 = -b - sqrtDisc
+        const t2 = -b + sqrtDisc
+        const tHit = t1 > 0 ? t1 : t2 > 0 ? t2 : -1
+        if (tHit > 0 && tHit < Math.max(35_000, camAlt * 14)) {
+          hitDist = tHit
+          const hitGeo = ecefToLatLonAlt({
+            x: camECEF.x + camFwdECEF.x * tHit,
+            y: camECEF.y + camFwdECEF.y * tHit,
+            z: camECEF.z + camFwdECEF.z * tHit,
+          })
+          hitLat = hitGeo.latDeg
+          hitLon = hitGeo.lonDeg
+          hasSphereHit = true
+        }
+      }
+      if (!hasSphereHit) {
+        const focusGeo = ecefToLatLonAlt({
+          x: camECEF.x + camFwdECEF.x * hitDist,
+          y: camECEF.y + camFwdECEF.y * hitDist,
+          z: camECEF.z + camFwdECEF.z * hitDist,
+        })
+        hitLat = focusGeo.latDeg
+        hitLon = focusGeo.lonDeg
+      }
+
+      const effAlt = Math.max(4, camR - hitRadius)
+      const cosLatUnder = Math.max(0.22, Math.cos(worldState.camera.latDeg * DEG2RAD))
+      const cosLatHit = Math.max(0.22, Math.cos(hitLat * DEG2RAD))
+      const idealZUnder = clampJS(
+        Math.floor(Math.log2((40_030_173 * cosLatUnder * 2.65) / Math.max(20, effAlt))) + 1,
+        this.minZoom + 1,
+        this.maxZoom,
+      )
+      const idealZHit = clampJS(
+        Math.floor(Math.log2((40_030_173 * cosLatHit * 2.65) / Math.max(20, hitDist))) + 1,
+        this.minZoom + 1,
+        this.maxZoom,
+      )
+
+      // Warm BOTH exact crosshair ground hit AND camera-underfoot 2x2 aligned quadtree sibling chains!
       const targets = [
-        [worldState.camera.latDeg, worldState.camera.lonDeg, 0],
-        [focusLat, focusLon, 1],
+        [hitLat, hitLon, idealZHit, 0],
+        [worldState.camera.latDeg, worldState.camera.lonDeg, idealZUnder, 1],
       ]
-      for (const [tLat, tLon, ti] of targets) {
-        for (let pz = this.minZoom + 1; pz <= idealZ; pz++) {
+      for (const [tLat, tLon, tIdealZ, ti] of targets) {
+        for (let pz = this.minZoom + 1; pz <= tIdealZ; pz++) {
           const { fx, fy } = latLonToTileFrac(tLat, tLon, pz)
           const pn = 1 << pz
           // Align to exact quadtree parent boundary (even cx, cy) so ALL 4 siblings load together!

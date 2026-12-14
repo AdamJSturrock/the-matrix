@@ -11,21 +11,20 @@ import {
   vec3,
 } from 'three/tsl'
 import { Subsystem } from '../../core/Subsystem.js'
-import { TAU, fbm2D, pcgHash } from '../../core/constants.js'
+import {
+  FRUSTUM_GUARD_BAND,
+  HeightCellCache,
+  MARCH_STEPS,
+  MAX_GRASS_INSTANCES,
+  N_HORIZON_SECTORS,
+  createHorizonState,
+  extractCameraFrustumPlanes,
+  isPointHorizonOccluded,
+  packHorizonGrassRings,
+  rebuildHorizonTable,
+} from './horizonGrassRings.js'
 
-const N_HORIZON_SECTORS = 180 // 2° azimuthal horizon buckets around camera
-const MARCH_STEPS = 48 // Quadratic-spaced terrain height samples per radial ray
-const HORIZON_MIN_DIST = 8 // Near clip for horizon marching (meters)
-const HORIZON_MAX_DIST = 1800 // Covers grass, WeedsJS habitats, ProcForest, and CrowdSim
-const HORIZON_SPAN = HORIZON_MAX_DIST - HORIZON_MIN_DIST
 const DEBUG_RAY_STRIDE = 5 // Draw radial sightline fan every 10° (36 rays)
-
-// Precomputed quadratic step distances (fine near camera, wide toward distant ridges)
-const STEP_DISTANCES = new Float32Array(MARCH_STEPS)
-for (let s = 0; s < MARCH_STEPS; s++) {
-  const u = s / (MARCH_STEPS - 1)
-  STEP_DISTANCES[s] = HORIZON_MIN_DIST + HORIZON_SPAN * u * u
-}
 
 /**
  * Build a multi-blade crossed grass tuft BufferGeometry (3 angled tapered blades per tuft).
@@ -77,24 +76,25 @@ function createGrassTuftGeometry() {
  *    that prevents distant ridges from falsely occluding closer hills, and shares
  *    `worldState.flora.isHorizonOccluded(x, z, topY)` with `WeedsHabitats`, `ProcForest`,
  *    and `CrowdSim`!
+ *  - World-Locked Concentric Camera-Following Grass & Wildflower Rings (`0..96 m` fine inner
+ *    ring + `96..420 m` distance-thinned outer ring) with frustum + horizon occlusion culling
+ *    and tight GPU instance compaction (`0 .. visibleCount - 1`) — zero swimming or yaw boiling!
  *  - Live 3D Horizon Debug Overlay (`toggles.horizonDebug`) drawing the 360° horizon ridge
  *    ring + radial sightline fan around the camera
- *  - Organic PCG-hashed clumped grass & wildflower scatter with WebGPU TSL wind sway
  */
 export class HorizonGrassSystem extends Subsystem {
   constructor() {
     super({ id: 'flora', label: 'Flora & Horizon Culler', priority: 40 })
     this._grassMesh = null
+    this._localRoot = null
     this._debugGroup = null
     this._debugRing = null
     this._debugRays = null
 
-    // Precomputed static clump descriptors for fast horizon-culling pass
-    this._clumps = []
-
     // Per-step running max slope table: horizonSlopes[az * MARCH_STEPS + step]
-    this._horizonSlopes = new Float32Array(N_HORIZON_SECTORS * MARCH_STEPS)
-    this._ridgePoints = new Float32Array(N_HORIZON_SECTORS * 3)
+    this._horizonState = createHorizonState()
+    this._horizonSlopes = this._horizonState.slopes
+    this._ridgePoints = this._horizonState.ridgePoints
     this._horizonActive = false
     this._horizonCamX = 0
     this._horizonCamY = 0
@@ -107,14 +107,29 @@ export class HorizonGrassSystem extends Subsystem {
 
     this._uTime = uniform(0)
     this._uWind = uniform(new THREE.Vector2(4, 2))
+    this._uAltFade = uniform(1)
 
-    this._dummy = new THREE.Object3D()
+    // Spatial LRU height cache & reusable frustum buffers
+    this._heightCache = new HeightCellCache()
+    this._frustumPlanes = new Float64Array(24)
+    this._lastFrustumPlanes = new Float64Array(24)
+    this._hadFrustum = false
+    this._boundIsHorizonOccluded = (x, z, topY) => this.isHorizonOccluded(x, z, topY)
+
     this._lastCamX = Number.NaN
     this._lastCamY = Number.NaN
     this._lastCamZ = Number.NaN
+    this._lastGrassCamX = Number.NaN
+    this._lastGrassCamY = Number.NaN
+    this._lastGrassCamZ = Number.NaN
     this._lastCullingEnabled = null
+    this._lastGrassCullingEnabled = null
     this._lastDebugEnabled = null
+    this._wasShowingGrass = false
+
     this._visibleCount = 0
+    this._candidateCount = 0
+    this._culledCount = 0
   }
 
   /** Optional plug-in hook for custom procedural forest factories. */
@@ -134,29 +149,28 @@ export class HorizonGrassSystem extends Subsystem {
     this.ctx = ctx
     const { roots, worldState } = ctx
     const sampleH = worldState.planet.sampleLocalHeight
+    this._localRoot = roots.localRoot
 
-    this._buildHorizonGrass(roots.localRoot, sampleH)
+    this._buildHorizonGrass(roots.localRoot, sampleH, worldState.camera?.localPos)
     this._buildHorizonDebugOverlay(roots.localRoot)
 
     // Expose shared radial terrain horizon occlusion query on the worldState blackboard
     worldState.flora.horizonSectors = N_HORIZON_SECTORS
     worldState.flora.horizonSteps = MARCH_STEPS
-    worldState.flora.isHorizonOccluded = (x, z, topY) => this.isHorizonOccluded(x, z, topY)
+    worldState.flora.isHorizonOccluded = this._boundIsHorizonOccluded
     worldState.flora.culling.grass = {
-      visible: this._clumps.length,
-      total: this._clumps.length,
-      culled: 0,
+      visible: this._visibleCount,
+      total: this._candidateCount,
+      culled: this._culledCount,
     }
-    worldState.flora.totalInstances = this._clumps.length
-    worldState.flora.visibleInstances = this._clumps.length
+    worldState.flora.totalInstances = this._candidateCount
+    worldState.flora.visibleInstances = this._visibleCount
   }
 
-  _buildHorizonGrass(parent, sampleH) {
-    const targetCount = 5200
-    const radius = 420
+  _buildHorizonGrass(parent, sampleH, initialCamPos) {
     const geo = createGrassTuftGeometry()
 
-    // WebGPU TSL wind-bending grass material
+    // WebGPU TSL wind-bending grass material with smooth altitude tip scale fade
     const mat = new THREE.MeshStandardNodeMaterial({
       roughness: 0.78,
       metalness: 0.0,
@@ -169,7 +183,7 @@ export class HorizonGrassSystem extends Subsystem {
       const sway = sin(phase).mul(0.16).add(cos(phase.mul(0.57)).mul(0.08))
       const dx = this._uWind.x.mul(0.022).mul(sway.add(0.45)).mul(tipWeight)
       const dz = this._uWind.y.mul(0.022).mul(sway.add(0.45)).mul(tipWeight)
-      return positionLocal.add(vec3(dx, float(0.0), dz))
+      return positionLocal.add(vec3(dx, float(0.0), dz)).mul(this._uAltFade)
     })()
 
     mat.colorNode = Fn(() => {
@@ -178,57 +192,25 @@ export class HorizonGrassSystem extends Subsystem {
       return mix(rootCol, tipCol, uv().y)
     })()
 
-    // Organic PCG-hashed clumped scatter across valley meadows above shoreline
-    const color = new THREE.Color()
-    const clumps = []
-    let seed = 101
-    while (clumps.length < targetCount && seed < targetCount * 6) {
-      seed++
-      const r = Math.sqrt(pcgHash(seed, 1, 17)) * radius
-      const theta = pcgHash(seed, 2, 17) * TAU
-      const x = Math.cos(theta) * r + 15
-      const z = Math.sin(theta) * r + 75
-
-      const density = fbm2D(x * 0.018 + 3.1, z * 0.018 - 1.7, 3, 303)
-      if (pcgHash(seed, 3, 17) > density * 1.18) continue
-
-      const y = sampleH(x, z)
-      if (y < 2.2 || y > 135) continue
-
-      const scale = 0.7 + pcgHash(seed, 4, 17) * 1.25
-      const rotY = pcgHash(seed, 5, 17) * TAU
-      const isWildflower = pcgHash(seed, 6, 17) > 0.92
-
-      clumps.push({ x, y, z, scale, rotY, isWildflower, tint: pcgHash(seed, 7, 17) })
-    }
-    this._clumps = clumps
-
-    const mesh = new THREE.InstancedMesh(geo, mat, clumps.length)
+    const mesh = new THREE.InstancedMesh(geo, mat, MAX_GRASS_INSTANCES)
     mesh.name = 'HorizonCulledGrass'
     mesh.frustumCulled = false
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
 
-    for (let i = 0; i < clumps.length; i++) {
-      const c = clumps[i]
-      this._dummy.position.set(c.x, c.y, c.z)
-      this._dummy.rotation.set(0, c.rotY, 0)
-      this._dummy.scale.set(c.scale, c.scale, c.scale)
-      this._dummy.updateMatrix()
-      mesh.setMatrixAt(i, this._dummy.matrix)
-
-      if (c.isWildflower) {
-        if (c.tint > 0.5) color.setRGB(0.96, 0.72, 0.16)
-        else color.setRGB(0.62, 0.56, 0.96)
-      } else {
-        const g = 0.78 + c.tint * 0.36
-        color.setRGB(0.76 * g, 0.98 * g, 0.72 * g)
-      }
-      mesh.setColorAt(i, color)
+    // Pre-allocate instanceColor attribute upfront so TSL compiles per-instance color multiplier
+    mesh.setColorAt(0, new THREE.Color(1, 1, 1))
+    if (mesh.instanceColor) {
+      mesh.instanceColor.setUsage(THREE.DynamicDrawUsage)
     }
-    mesh.instanceMatrix.needsUpdate = true
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true
+    mesh.count = 0
 
     this._grassMesh = mesh
     parent.add(mesh)
+
+    // Populate initial world-locked concentric rings prior to first render()
+    const startX = initialCamPos?.x ?? 15
+    const startZ = initialCamPos?.z ?? 75
+    this._packGrassRings(startX, startZ, sampleH, null, false)
   }
 
   _buildHorizonDebugOverlay(parent) {
@@ -271,113 +253,100 @@ export class HorizonGrassSystem extends Subsystem {
 
   /**
    * Build the 180 × 48 per-step running max terrain slope horizon table around `camLocal`.
-   * Each slot `horizonSlopes[az * MARCH_STEPS + step]` records the maximum intervening
-   * terrain elevation slope encountered strictly up to `STEP_DISTANCES[step]`.
    */
   _rebuildHorizonTable(camLocal, sampleH) {
-    const cx = camLocal.x
-    const cy = camLocal.y
-    const cz = camLocal.z
-    this._horizonCamX = cx
-    this._horizonCamY = cy
-    this._horizonCamZ = cz
-
-    const slopes = this._horizonSlopes
-    const ridgePoints = this._ridgePoints
-
-    for (let az = 0; az < N_HORIZON_SECTORS; az++) {
-      const ang = (az / N_HORIZON_SECTORS) * TAU
-      const dx = Math.cos(ang)
-      const dz = Math.sin(ang)
-      const rowOffset = az * MARCH_STEPS
-
-      let runningMax = -1e9
-      let bestX = cx + dx * HORIZON_MAX_DIST
-      let bestY = cy
-      let bestZ = cz + dz * HORIZON_MAX_DIST
-
-      for (let step = 0; step < MARCH_STEPS; step++) {
-        const dist = STEP_DISTANCES[step]
-        const sx = cx + dx * dist
-        const sz = cz + dz * dist
-        const th = sampleH(sx, sz)
-        const slope = (th - cy) / dist
-        if (slope > runningMax) {
-          runningMax = slope
-          bestX = sx
-          bestY = th
-          bestZ = sz
-        }
-        slopes[rowOffset + step] = runningMax
-      }
-
-      ridgePoints[az * 3] = bestX
-      ridgePoints[az * 3 + 1] = bestY + 1.8
-      ridgePoints[az * 3 + 2] = bestZ
-    }
+    rebuildHorizonTable(this._horizonState, camLocal, sampleH)
+    this._horizonCamX = this._horizonState.camX
+    this._horizonCamY = this._horizonState.camY
+    this._horizonCamZ = this._horizonState.camZ
   }
 
   /**
    * Shared Radial Terrain Horizon Occlusion query used by Grass, WeedsJS Habitats,
    * ProcThreeTree Forests, and CrowdSim agents.
-   *
-   * Tests whether the top of an object `(x, z, topY)` lies strictly below the intervening
-   * terrain horizon silhouette in front of it. Tall trees peeking above a ridge remain visible!
    */
   isHorizonOccluded(x, z, topY) {
-    if (!this._horizonActive) return false
-
-    const dx = x - this._horizonCamX
-    const dz = z - this._horizonCamZ
-    const dist = Math.hypot(dx, dz)
-
-    if (dist <= HORIZON_MIN_DIST + 4 || dist >= HORIZON_MAX_DIST) return false
-
-    // Map distance back to the quadratic step strictly IN FRONT of this object
-    const u = Math.sqrt((dist - HORIZON_MIN_DIST) / HORIZON_SPAN)
-    const step = Math.floor(u * (MARCH_STEPS - 1)) - 1
-    if (step < 0) return false
-
-    let ang = Math.atan2(dz, dx)
-    if (ang < 0) ang += TAU
-    const fSector = (ang / TAU) * N_HORIZON_SECTORS
-    const az0 = Math.floor(fSector) % N_HORIZON_SECTORS
-    const az1 = (az0 + 1) % N_HORIZON_SECTORS
-
-    // Conservative minimum across bracketing sectors prevents false edge popping
-    const s0 = this._horizonSlopes[az0 * MARCH_STEPS + step]
-    const s1 = this._horizonSlopes[az1 * MARCH_STEPS + step]
-    const interveningSlope = s0 < s1 ? s0 : s1
-
-    const objTopSlope = (topY - this._horizonCamY) / dist
-    return objTopSlope < interveningSlope - 0.012
+    this._horizonState.active = this._horizonActive
+    this._horizonState.camX = this._horizonCamX
+    this._horizonState.camY = this._horizonCamY
+    this._horizonState.camZ = this._horizonCamZ
+    return isPointHorizonOccluded(this._horizonState, x, z, topY)
   }
 
-  _updateGrassMatrices(cullingEnabled) {
-    const clumps = this._clumps
-    const mesh = this._grassMesh
-    if (!mesh || clumps.length === 0) return
-
-    let visible = 0
-    for (let i = 0; i < clumps.length; i++) {
-      const c = clumps[i]
-      const occluded = cullingEnabled && this.isHorizonOccluded(c.x, c.z, c.y + c.scale * 0.85)
-
-      if (!occluded) {
-        visible++
-        this._dummy.position.set(c.x, c.y, c.z)
-        this._dummy.rotation.set(0, c.rotY, 0)
-        this._dummy.scale.set(c.scale, c.scale, c.scale)
-      } else {
-        this._dummy.position.set(c.x, c.y - 10, c.z)
-        this._dummy.scale.set(0, 0, 0)
+  _hasFrustumChanged(planes) {
+    if (!planes) {
+      if (this._hadFrustum) {
+        this._hadFrustum = false
+        return true
       }
-      this._dummy.updateMatrix()
-      mesh.setMatrixAt(i, this._dummy.matrix)
+      return false
+    }
+    if (!this._hadFrustum) {
+      this._hadFrustum = true
+      this._lastFrustumPlanes.set(planes)
+      return true
     }
 
-    mesh.instanceMatrix.needsUpdate = true
-    this._visibleCount = visible
+    const prev = this._lastFrustumPlanes
+    for (let p = 0; p < 6; p++) {
+      const off = p * 4
+      if (
+        Math.abs(planes[off] - prev[off]) > 0.006 ||
+        Math.abs(planes[off + 1] - prev[off + 1]) > 0.006 ||
+        Math.abs(planes[off + 2] - prev[off + 2]) > 0.006
+      ) {
+        prev.set(planes)
+        return true
+      }
+    }
+    return false
+  }
+
+  _packGrassRings(camX, camZ, sampleH, frustumPlanes, cullingEnabled) {
+    const mesh = this._grassMesh
+    if (!mesh) return
+
+    const matrixAttr = mesh.instanceMatrix
+    const colorAttr = mesh.instanceColor
+
+    const { visibleCount, candidateTotal, culledCount } = packHorizonGrassRings({
+      camX,
+      camZ,
+      sampleH,
+      matrixArray: matrixAttr.array,
+      colorArray: colorAttr ? colorAttr.array : null,
+      maxInstances: MAX_GRASS_INSTANCES,
+      frustumPlanes,
+      guardBand: FRUSTUM_GUARD_BAND,
+      cullingEnabled,
+      isHorizonOccluded: this._boundIsHorizonOccluded,
+      heightCache: this._heightCache,
+    })
+
+    mesh.count = visibleCount
+    if (visibleCount > 0) {
+      if (typeof matrixAttr.clearUpdateRanges === 'function') {
+        matrixAttr.clearUpdateRanges()
+      }
+      if (typeof matrixAttr.addUpdateRange === 'function') {
+        matrixAttr.addUpdateRange(0, visibleCount * 16)
+      }
+      matrixAttr.needsUpdate = true
+
+      if (colorAttr) {
+        if (typeof colorAttr.clearUpdateRanges === 'function') {
+          colorAttr.clearUpdateRanges()
+        }
+        if (typeof colorAttr.addUpdateRange === 'function') {
+          colorAttr.addUpdateRange(0, visibleCount * 3)
+        }
+        colorAttr.needsUpdate = true
+      }
+    }
+
+    this._visibleCount = visibleCount
+    this._candidateCount = candidateTotal
+    this._culledCount = culledCount
   }
 
   _updateDebugOverlayGeometry() {
@@ -408,39 +377,48 @@ export class HorizonGrassSystem extends Subsystem {
   render(renderer, scene, camera, worldState) {
     void renderer
     void scene
-    void camera
 
     const ws = worldState
     const alt = ws.camera.altitude
     const localPos = ws.camera.localPos
-    const distFromAnchor = Math.hypot(localPos.x, localPos.z)
 
-    // Sync TSL wind uniforms directly from WeatherSim
+    // Sync TSL wind & smooth altitude tip-fade (1,400 .. 1,800 m) uniforms
     this._uTime.value = ws.realElapsedSec
     this._uWind.value.set(ws.weather.windVector.x, ws.weather.windVector.z)
 
-    // Altitude-based LOD visibility
-    const inValleyRange = alt < 2400 && distFromAnchor < 2600
-    const showGrass = alt < 1800 && distFromAnchor < 2200
-    this._grassMesh.visible = showGrass
+    let altFade = 1.0
+    if (alt >= 1800) {
+      altFade = 0.0
+    } else if (alt > 1400) {
+      const t = (alt - 1400) / 400
+      altFade = 1.0 - t * t * (3.0 - 2.0 * t)
+    }
+    this._uAltFade.value = altFade
+
+    // Altitude-based LOD visibility (follows camera anywhere across local frame)
+    const inHorizonRange = alt < 2400
+    const showGrass = alt < 1800
+    if (this._grassMesh) {
+      this._grassMesh.visible = showGrass
+    }
 
     const cullingEnabled = Boolean(ws.toggles.horizonCulling)
-    const debugEnabled = Boolean(ws.toggles.horizonDebug) && inValleyRange
-    this._horizonActive = cullingEnabled && inValleyRange
+    const debugEnabled = Boolean(ws.toggles.horizonDebug) && inHorizonRange
+    this._horizonActive = cullingEnabled && inHorizonRange
+    this._horizonState.active = this._horizonActive
 
-    const moved =
+    const horizonMoved =
       Number.isNaN(this._lastCamX) ||
       Math.hypot(localPos.x - this._lastCamX, localPos.z - this._lastCamZ) > 2.0 ||
       Math.abs(localPos.y - this._lastCamY) > 1.5 ||
       cullingEnabled !== this._lastCullingEnabled ||
       debugEnabled !== this._lastDebugEnabled
 
-    if (inValleyRange && moved) {
+    let horizonRebuilt = false
+    if (inHorizonRange && horizonMoved) {
       if (cullingEnabled || debugEnabled) {
         this._rebuildHorizonTable(localPos, ws.planet.sampleLocalHeight)
-      }
-      if (showGrass) {
-        this._updateGrassMatrices(cullingEnabled)
+        horizonRebuilt = true
       }
       if (debugEnabled) {
         this._updateDebugOverlayGeometry()
@@ -453,20 +431,59 @@ export class HorizonGrassSystem extends Subsystem {
       this._lastCamZ = localPos.z
       this._lastCullingEnabled = cullingEnabled
       this._lastDebugEnabled = debugEnabled
-    } else if (!inValleyRange && this._lastCullingEnabled !== false) {
+    } else if (!inHorizonRange && this._lastCullingEnabled !== false) {
       this._horizonVersion++
       ws.flora.horizonVersion = this._horizonVersion
       this._lastCullingEnabled = false
     }
+
+    if (showGrass) {
+      this._grassMesh?.updateWorldMatrix?.(true, false)
+      const planes = extractCameraFrustumPlanes(
+        camera,
+        this._grassMesh?.matrixWorld ?? this._localRoot?.matrixWorld ?? null,
+        localPos,
+        this._frustumPlanes,
+      )
+
+      const grassMoved =
+        !this._wasShowingGrass ||
+        horizonRebuilt ||
+        cullingEnabled !== this._lastGrassCullingEnabled ||
+        Number.isNaN(this._lastGrassCamX) ||
+        Math.hypot(localPos.x - this._lastGrassCamX, localPos.z - this._lastGrassCamZ) > 0.75 ||
+        Math.abs(localPos.y - this._lastGrassCamY) > 0.75
+
+      const frustumChanged = this._hasFrustumChanged(planes)
+
+      if (grassMoved || frustumChanged) {
+        if (planes) {
+          this._hadFrustum = true
+          this._lastFrustumPlanes.set(planes)
+        }
+        this._packGrassRings(
+          localPos.x,
+          localPos.z,
+          ws.planet.sampleLocalHeight,
+          planes,
+          this._horizonActive,
+        )
+        this._lastGrassCamX = localPos.x
+        this._lastGrassCamY = localPos.y
+        this._lastGrassCamZ = localPos.z
+        this._lastGrassCullingEnabled = cullingEnabled
+      }
+    }
+    this._wasShowingGrass = showGrass
 
     if (this._debugGroup) {
       this._debugGroup.visible = debugEnabled
     }
 
     // Update grass culling stats + compute combined total across grass, crops, trees, agents
-    const gTotal = this._clumps.length
+    const gTotal = showGrass ? this._candidateCount : 0
     const gVis = showGrass ? this._visibleCount : 0
-    const gCulled = showGrass ? gTotal - gVis : 0
+    const gCulled = showGrass ? this._culledCount : 0
     ws.flora.culling.grass = { visible: gVis, total: gTotal, culled: gCulled }
 
     const c = ws.flora.culling
@@ -502,11 +519,12 @@ export class HorizonGrassSystem extends Subsystem {
       'Horizon Cull': on ? `ON · ${f.culledPercent}% (${totalCulled.toLocaleString()})` : 'OFF',
       'Horizon Grid': `${f.horizonSectors} az × ${f.horizonSteps} steps`,
       'Grass Tufts': `${c.grass.visible.toLocaleString()} / ${c.grass.total.toLocaleString()}`,
-      'Culled Breakdown': `G:${c.grass.culled} C:${c.crops.culled} T:${c.trees.culled} A:${c.agents.culled}`,
+      'Culled Breakdown': `G:${c.grass.culled} C:${c.crops?.culled ?? 0} T:${c.trees?.culled ?? 0} A:${c.agents?.culled ?? 0}`,
     }
   }
 
   dispose() {
+    this._heightCache.clear()
     this._grassMesh?.geometry.dispose()
     this._grassMesh?.material.dispose()
     this._debugRing?.geometry.dispose()

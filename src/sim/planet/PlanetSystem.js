@@ -115,15 +115,15 @@ export class PlanetSystem extends Subsystem {
       })
     }
 
-    // 1. LIVE Real Earth Quadtree (Esri World_Imagery + EOX + AWS Terrarium DEM + NASA VIIRS Night Lights!)
+    // 1. LIVE Real Earth Quadtree (Esri World_Imagery primary + EOX fallback + AWS Terrarium DEM + NASA VIIRS Night Lights!)
     this._realEarth = new RealEarthQuadtree({
       parent: scene,
       anchorFrame,
       minZoom: 2,
-      maxZoom: 15,
-      gridRes: 24,
+      maxZoom: 18,
+      gridRes: 28,
       maxConcurrentFetches: 24,
-      maxCacheSize: 420,
+      maxCacheSize: 520,
     })
 
     // 2. True 6-Face Procedural Tectonic Cubesphere Quadtree (0..540 Ma continental drift!)

@@ -9,6 +9,12 @@ import {
   lerp,
 } from './constants.js'
 
+const SIDEREAL_DEG_PER_SEC = 360.985647 / 86400
+
+function wrapLonDeg(deg) {
+  return ((((deg + 180) % 360) + 360) % 360) - 180
+}
+
 /**
  * Iconic Real Earth destinations with live satellite imagery, 3D Terrarium DEMs, & OpenFreeMap 3D Cities!
  */
@@ -226,7 +232,7 @@ export class CameraRig {
         // Look around (or orbit planet when at orbital altitude)
         if (this.altitude > 600_000) {
           const degScale = clamp(this.altitude / 55_000, 0.02, 0.28)
-          this.targetLonDeg -= dx * degScale * 0.55
+          this.targetLonDeg = wrapLonDeg(this.targetLonDeg - dx * degScale * 0.55)
           this.targetLatDeg = clamp(this.targetLatDeg + dy * degScale * 0.55, -82, 82)
         } else {
           this.targetYaw -= dx * 0.0042
@@ -305,7 +311,7 @@ export class CameraRig {
     const cosLat = Math.max(0.15, Math.cos(this.targetLatDeg * DEG2RAD))
     const dLon = (eastMeters / (R_EARTH * cosLat)) * (180 / Math.PI)
     this.targetLatDeg = clamp(this.targetLatDeg + dLat, -85, 85)
-    this.targetLonDeg = ((this.targetLonDeg + dLon + 540) % 360) - 180
+    this.targetLonDeg = wrapLonDeg(this.targetLonDeg + dLon)
   }
 
   /**
@@ -337,17 +343,19 @@ export class CameraRig {
     this.activeDestination = `place:${place.name}`
     this.activePreset = 'sky'
 
-    // Set sunlit local midday UTC for the destination longitude so it's vividly lit on arrival!
-    const middayUtc = ((12.5 - place.lonDeg / 15) % 24 + 24) % 24
-    const d = new Date(ws.simDate.getTime())
-    d.setUTCHours(Math.floor(middayUtc), Math.round((middayUtc % 1) * 60), 0, 0)
-    ws.simDate = d
+    // Preserve real-time UTC when in live clock mode; otherwise jump to sunlit local midday
+    if (ws.timeMode !== 'live') {
+      const middayUtc = ((12.5 - place.lonDeg / 15) % 24 + 24) % 24
+      const d = new Date(ws.simDate.getTime())
+      d.setUTCHours(Math.floor(middayUtc), Math.round((middayUtc % 1) * 60), 0, 0)
+      ws.simDate = d
+    }
 
     const groundElev = Math.max(0, place.elevation || 0)
     const viewAlt = groundElev > 1200 ? groundElev + 1_900 : groundElev + 1_150
 
     this.targetLatDeg = clamp(place.latDeg, -85, 85)
-    this.targetLonDeg = ((place.lonDeg + 540) % 360) - 180
+    this.targetLonDeg = wrapLonDeg(place.lonDeg)
     this.targetAltitude = clamp(viewAlt, 120, 24_000_000)
     this.targetYaw = 0.35
     this.targetPitch = -0.34
@@ -375,8 +383,8 @@ export class CameraRig {
     this.activeDestination = dest.id
     this.activePreset = 'sky'
 
-    // Set sunlit local midday UTC when jumping across time zones so destination is vividly illuminated!
-    if (dest.utcHours !== undefined) {
+    // Preserve real-time UTC when in live clock mode; otherwise jump to sunlit local midday
+    if (dest.utcHours !== undefined && this.kernel.worldState.timeMode !== 'live') {
       const ws = this.kernel.worldState
       const d = new Date(ws.simDate.getTime())
       const wholeHr = Math.floor(dest.utcHours)
@@ -499,7 +507,7 @@ export class CameraRig {
     }
 
     this.targetLatDeg = clamp(latDeg, -85, 85)
-    this.targetLonDeg = ((lonDeg + 540) % 360) - 180
+    this.targetLonDeg = wrapLonDeg(lonDeg)
     this.targetAltitude = clamp(altitude, 1.2, 24_000_000)
     if (target.yaw !== undefined) this.targetYaw = target.yaw
     if (target.pitch !== undefined) this.targetPitch = clamp(target.pitch, -1.5, 1.35)
@@ -591,10 +599,26 @@ export class CameraRig {
         this.setRideAlong(null)
       }
 
-      // Smooth exponential damping across both spatial & log-altitude axes
+      // Inertial / Sun-locked Orbit mode: drift camera westward at Earth's sidereal spin rate
+      // so the orbital camera stays inertial relative to the Sun & stars while Earth rotates Eastward!
+      if (
+        ws.toggles?.inertialOrbit &&
+        this.altitude > 2_000_000 &&
+        !ws.paused &&
+        !this.rideAlongId &&
+        !ws.camera.rideAlongId
+      ) {
+        const simDt = dt * ws.timeScale
+        const dLon = -SIDEREAL_DEG_PER_SEC * simDt
+        this.lonDeg = wrapLonDeg(this.lonDeg + dLon)
+        this.targetLonDeg = wrapLonDeg(this.targetLonDeg + dLon)
+      }
+
+      // Smooth exponential damping across both spatial & log-altitude axes (shortest-arc longitude)
       const smooth = 1 - Math.exp(-dt * 6.5)
       this.latDeg = lerp(this.latDeg, this.targetLatDeg, smooth)
-      this.lonDeg = lerp(this.lonDeg, this.targetLonDeg, smooth)
+      const lonDiff = wrapLonDeg(this.targetLonDeg - this.lonDeg)
+      this.lonDeg = wrapLonDeg(this.lonDeg + lonDiff * smooth)
 
       const logAlt = lerp(Math.log(Math.max(1, this.altitude)), Math.log(Math.max(1, this.targetAltitude)), smooth)
       this.altitude = Math.exp(logAlt)

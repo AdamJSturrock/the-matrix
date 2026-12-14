@@ -27,6 +27,8 @@ async function bootstrap() {
   renderer.setSize(window.innerWidth, window.innerHeight)
   renderer.toneMapping = THREE.ACESFilmicToneMapping
   renderer.toneMappingExposure = 1.08
+  renderer.shadowMap.enabled = true
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap
   viewportEl.appendChild(renderer.domElement)
 
   await renderer.init()
@@ -105,13 +107,48 @@ async function bootstrap() {
       hud.refresh(true)
       return cameraRig.rideAlongId
     },
+    syncToLiveNow() {
+      if (typeof kernel.syncToLiveNow === 'function') {
+        kernel.syncToLiveNow()
+      } else {
+        kernel.worldState.simDate = new Date()
+        kernel.worldState.paused = false
+        kernel.worldState.timeScale = 1
+        kernel.worldState.timeMode = 'live'
+      }
+      hud.refresh(true)
+      return kernel.worldState.simDate.toISOString()
+    },
+    setDayOfYear(dayOfYear) {
+      if (typeof kernel.setDayOfYear === 'function') {
+        kernel.setDayOfYear(dayOfYear)
+      } else {
+        const prev = kernel.worldState.simDate
+        kernel.worldState.simDate = new Date(
+          Date.UTC(
+            prev.getUTCFullYear(),
+            0,
+            dayOfYear,
+            prev.getUTCHours(),
+            prev.getUTCMinutes(),
+            prev.getUTCSeconds(),
+            prev.getUTCMilliseconds(),
+          ),
+        )
+        kernel.worldState.timeMode = 'manual'
+      }
+      hud.refresh(true)
+      return kernel.worldState.simDate.toISOString()
+    },
     getTelemetrySnapshot() {
       const ws = kernel.worldState
       return {
         simDate: ws.simDate.toISOString(),
+        timeMode: ws.timeMode ?? 'manual',
         paused: ws.paused,
         timeScale: ws.timeScale,
         visionLens: ws.visionLens,
+        liveFeedStatus: ws.telemetry.feedStatus ?? kernel.getSubsystem('telemetry')?.getLiveFeedStatus?.() ?? 'Offline Sim',
         perf: { ...ws.perf },
         camera: {
           preset: ws.camera.preset,

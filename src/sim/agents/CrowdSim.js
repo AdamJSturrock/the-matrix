@@ -2,13 +2,167 @@ import * as THREE from 'three/webgpu'
 import { Subsystem } from '../../core/Subsystem.js'
 import { TAU, clamp, pcgHash } from '../../core/constants.js'
 
+const AGENT_HIDE_ALT_M = 2_500
+
+// Muted realistic outdoor jacket, coat, and earth tones for walking humans
+const HUMAN_COAT_PALETTE = [
+  0x434d56, // charcoal slate coat
+  0x55644c, // olive field jacket
+  0x8b775e, // warm khaki / tan
+  0x7e4f3d, // muted rust / terracotta
+  0x3e5066, // muted maritime navy
+  0x6d747a, // heather stone gray
+  0x68484c, // deep plum / burgundy
+  0x8f7446, // warm ochre / camel
+  0x52453b, // espresso brown
+  0x4c6270, // weathered slate blue
+]
+
+// Natural earth/fur tones for valley deer/elk wildlife herd
+const HERD_FUR_PALETTE = [
+  0x7b5c42,
+  0x8c6b4e,
+  0x6d523c,
+  0x94765a,
+  0x634b38,
+]
+
+/**
+ * Merge multiple BufferGeometry parts with per-part grayscale AO vertex shading
+ * into a single clean non-indexed BufferGeometry (zero external addon dependency).
+ */
+function mergeShadedParts(parts) {
+  const nonIndexed = parts.map(({ geo, shade }) => {
+    const g = geo.index ? geo.toNonIndexed() : geo
+    if (!g.attributes.normal) g.computeVertexNormals()
+    return { g, shade }
+  })
+
+  let totalVerts = 0
+  for (const { g } of nonIndexed) totalVerts += g.attributes.position.count
+
+  const positions = new Float32Array(totalVerts * 3)
+  const normals = new Float32Array(totalVerts * 3)
+  const colors = new Float32Array(totalVerts * 3)
+
+  let vOffset = 0
+  for (const { g, shade } of nonIndexed) {
+    const pos = g.attributes.position.array
+    const nrm = g.attributes.normal.array
+    const count = g.attributes.position.count
+
+    positions.set(pos, vOffset * 3)
+    normals.set(nrm, vOffset * 3)
+    for (let i = 0; i < count; i++) {
+      const idx = (vOffset + i) * 3
+      colors[idx] = shade
+      colors[idx + 1] = shade
+      colors[idx + 2] = shade
+    }
+    vOffset += count
+    g.dispose()
+  }
+
+  for (const { geo } of parts) geo.dispose()
+
+  const merged = new THREE.BufferGeometry()
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3))
+  merged.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+  merged.computeBoundingSphere()
+  return merged
+}
+
+/**
+ * Build a properly proportioned 1.75 m low-poly stylized human silhouette
+ * (merged head + neck + torso + arms + legs), grounded cleanly at feet y = 0.
+ */
+function buildHumanSilhouetteGeometry() {
+  // Left & right legs (0.00 m -> 0.80 m) in a subtle stride
+  const legL = new THREE.CylinderGeometry(0.068, 0.048, 0.8, 6)
+  legL.translate(-0.088, 0.4, 0.018)
+
+  const legR = new THREE.CylinderGeometry(0.068, 0.048, 0.8, 6)
+  legR.translate(0.088, 0.4, -0.018)
+
+  // Torso / jacket (0.78 m -> 1.40 m), wider shoulders, realistic chest depth
+  const torso = new THREE.CylinderGeometry(0.165, 0.135, 0.62, 7)
+  torso.scale(1.18, 1.0, 0.68)
+  torso.translate(0, 1.09, 0)
+
+  // Left & right arms beside torso (0.85 m -> 1.35 m)
+  const armL = new THREE.CylinderGeometry(0.046, 0.036, 0.5, 5)
+  armL.rotateZ(0.07)
+  armL.translate(-0.228, 1.09, -0.012)
+
+  const armR = new THREE.CylinderGeometry(0.046, 0.036, 0.5, 5)
+  armR.rotateZ(-0.07)
+  armR.translate(0.228, 1.09, 0.012)
+
+  // Neck (1.39 m -> 1.48 m)
+  const neck = new THREE.CylinderGeometry(0.046, 0.056, 0.09, 6)
+  neck.translate(0, 1.435, 0)
+
+  // Head (centered at 1.61 m, top at 1.75 m)
+  const head = new THREE.IcosahedronGeometry(0.132, 1)
+  head.scale(0.92, 1.06, 0.96)
+  head.translate(0, 1.61, 0)
+
+  return mergeShadedParts([
+    { geo: legL, shade: 0.45 },
+    { geo: legR, shade: 0.45 },
+    { geo: torso, shade: 1.0 },
+    { geo: armL, shade: 0.92 },
+    { geo: armR, shade: 0.92 },
+    { geo: neck, shade: 0.84 },
+    { geo: head, shade: 0.88 },
+  ])
+}
+
+/**
+ * Build a low-poly stylized deer/elk wildlife silhouette (~1.25 m tall, grounded at y = 0)
+ * scaled realistically next to 1.75 m humans and 12–18 m ProcThreeTree trees.
+ */
+function buildWildlifeHerdGeometry() {
+  const body = new THREE.CylinderGeometry(0.22, 0.24, 0.95, 6)
+  body.rotateX(Math.PI / 2)
+  body.scale(0.88, 1.0, 1.0)
+  body.translate(0, 0.78, 0)
+
+  const legFL = new THREE.CylinderGeometry(0.048, 0.032, 0.72, 5)
+  legFL.translate(-0.13, 0.36, 0.32)
+  const legFR = new THREE.CylinderGeometry(0.048, 0.032, 0.72, 5)
+  legFR.translate(0.13, 0.36, 0.32)
+  const legBL = new THREE.CylinderGeometry(0.052, 0.034, 0.72, 5)
+  legBL.translate(-0.13, 0.36, -0.32)
+  const legBR = new THREE.CylinderGeometry(0.052, 0.034, 0.72, 5)
+  legBR.translate(0.13, 0.36, -0.32)
+
+  const neck = new THREE.CylinderGeometry(0.085, 0.12, 0.42, 5)
+  neck.rotateX(0.45)
+  neck.translate(0, 1.02, 0.48)
+
+  const head = new THREE.BoxGeometry(0.14, 0.15, 0.28)
+  head.translate(0, 1.22, 0.62)
+
+  return mergeShadedParts([
+    { geo: body, shade: 1.0 },
+    { geo: legFL, shade: 0.68 },
+    { geo: legFR, shade: 0.68 },
+    { geo: legBL, shade: 0.65 },
+    { geo: legBR, shade: 0.65 },
+    { geo: neck, shade: 0.94 },
+    { geo: head, shade: 0.88 },
+  ])
+}
+
 /**
  * CrowdSim:
  *  - Instanced living agents & wildlife boids/herds foundation:
  *      1. Aerial Wildlife Flocks (3D Reynolds Boids: separation, alignment, cohesion + terrain clearance)
  *      2. Valley Wildlife Herds (grazing/roaming deer/elk groups following terrain slope)
- *      3. Walking Human Agents (strolling coastal paths, sheltering when WeatherSim stormIndex rises)
- *  - Designed with clean SoA typed arrays ready for drop-in WebGPU Compute Shader acceleration!
+ *      3. Walking Human Agents (1.75 m low-poly silhouettes strolling coastal paths, sheltering in storms)
+ *  - Cleanly hidden above 2.5 km altitude and scaled realistically relative to 12–18 m ProcThreeTree trees.
  */
 export class CrowdSim extends Subsystem {
   constructor() {
@@ -61,6 +215,7 @@ export class CrowdSim extends Subsystem {
         vz: (pcgHash(i, 8, 505) - 0.5) * 2,
         goalX: x,
         goalZ: z,
+        scale: 0.88 + pcgHash(i, 19, 505) * 0.24,
         phase: pcgHash(i, 9, 505) * TAU,
       })
     }
@@ -76,41 +231,66 @@ export class CrowdSim extends Subsystem {
         homeZ: z,
         goalX: x + (pcgHash(i, 13, 505) - 0.5) * 90,
         goalZ: z + (pcgHash(i, 14, 505) - 0.5) * 90,
-        speed: 1.3 + pcgHash(i, 15, 505) * 0.7,
+        speed: 1.25 + pcgHash(i, 15, 505) * 0.55,
+        scale: 0.93 + pcgHash(i, 17, 505) * 0.13, // ~1.63 m - 1.85 m realistic human heights
         phase: pcgHash(i, 16, 505) * TAU,
       })
     }
 
-    // Bird V-wing instanced mesh
-    const birdGeo = new THREE.ConeGeometry(0.42, 1.35, 3)
+    // Bird V-wing instanced mesh (realistic ~0.75 m wingspan relative to trees)
+    const birdGeo = new THREE.ConeGeometry(0.26, 0.72, 3)
     birdGeo.rotateX(Math.PI / 2)
-    birdGeo.scale(2.1, 0.25, 1.0)
-    const birdMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.7 })
+    birdGeo.scale(1.85, 0.22, 1.0)
+    const birdMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.72 })
     this._birdMesh = new THREE.InstancedMesh(birdGeo, birdMat, this.birdCount)
     this._birdMesh.name = 'AerialBirdBoids'
     this._birdMesh.frustumCulled = false
 
-    // Wildlife herd instanced mesh
-    const herdGeo = new THREE.CapsuleGeometry(0.36, 0.7, 4, 6)
-    herdGeo.rotateX(Math.PI / 2)
-    herdGeo.translate(0, 0.85, 0)
-    const herdMat = new THREE.MeshStandardMaterial({ color: 0x8f6642, roughness: 0.9 })
+    // Wildlife herd instanced mesh (~1.25 m tall grounded silhouette, shadow-casting)
+    const herdGeo = buildWildlifeHerdGeometry()
+    const herdMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.9,
+      metalness: 0.02,
+    })
     this._herdMesh = new THREE.InstancedMesh(herdGeo, herdMat, this.herdCount)
     this._herdMesh.name = 'ValleyWildlifeHerd'
     this._herdMesh.frustumCulled = false
+    this._herdMesh.castShadow = true
+    this._herdMesh.receiveShadow = true
 
-    // Walking human agent instanced mesh
-    const walkerGeo = new THREE.CapsuleGeometry(0.28, 1.15, 4, 6)
-    walkerGeo.translate(0, 0.88, 0)
-    const walkerMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.65 })
+    const furTint = new THREE.Color()
+    for (let i = 0; i < this.herdCount; i++) {
+      const hex = HERD_FUR_PALETTE[i % HERD_FUR_PALETTE.length]
+      furTint.setHex(hex).offsetHSL(0, 0, (pcgHash(i, 23, 505) - 0.5) * 0.06)
+      this._herdMesh.setColorAt(i, furTint)
+    }
+    if (this._herdMesh.instanceColor) this._herdMesh.instanceColor.needsUpdate = true
+
+    // Walking human agent instanced mesh: 1.75 m low-poly silhouette grounded at y = 0
+    const walkerGeo = buildHumanSilhouetteGeometry()
+    const walkerMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.84,
+      metalness: 0.04,
+    })
     this._walkerMesh = new THREE.InstancedMesh(walkerGeo, walkerMat, this.walkerCount)
     this._walkerMesh.name = 'WalkingHumanAgents'
     this._walkerMesh.frustumCulled = false
+    this._walkerMesh.castShadow = true
+    this._walkerMesh.receiveShadow = true
 
-    const tint = new THREE.Color()
+    const coatTint = new THREE.Color()
     for (let i = 0; i < this.walkerCount; i++) {
-      tint.setHSL(pcgHash(i, 21, 505), 0.55, 0.58)
-      this._walkerMesh.setColorAt(i, tint)
+      const idx = Math.floor(pcgHash(i, 21, 505) * HUMAN_COAT_PALETTE.length)
+      coatTint.setHex(HUMAN_COAT_PALETTE[idx]).offsetHSL(
+        (pcgHash(i, 25, 505) - 0.5) * 0.03,
+        (pcgHash(i, 26, 505) - 0.5) * 0.05,
+        (pcgHash(i, 27, 505) - 0.5) * 0.07,
+      )
+      this._walkerMesh.setColorAt(i, coatTint)
     }
     if (this._walkerMesh.instanceColor) this._walkerMesh.instanceColor.needsUpdate = true
 
@@ -250,10 +430,11 @@ export class CrowdSim extends Subsystem {
     void scene
     void camera
 
+    // Cleanly hide walkers, wildlife herds & local birds above 2.5 km altitude
     const visible =
       worldState.toggles.agents &&
-      worldState.camera.altitude < 4500 &&
-      Math.hypot(worldState.camera.localPos.x, worldState.camera.localPos.z) < 5500
+      worldState.camera.altitude < AGENT_HIDE_ALT_M &&
+      Math.hypot(worldState.camera.localPos.x, worldState.camera.localPos.z) < 4200
 
     this._birdMesh.visible = visible
     this._herdMesh.visible = visible
@@ -290,38 +471,38 @@ export class CrowdSim extends Subsystem {
     }
     this._birdMesh.instanceMatrix.needsUpdate = true
 
-    // Update wildlife herd matrices + horizon culling
+    // Update wildlife herd matrices + horizon culling (grounded at y = 0)
     for (let i = 0; i < this._herd.length; i++) {
       const h = this._herd[i]
       const y = sampleH(h.x, h.z)
-      if (cullOn && isOccluded(h.x, h.z, y + 1.8)) {
+      if (cullOn && isOccluded(h.x, h.z, y + 1.6)) {
         this._dummy.position.set(h.x, y - 10, h.z)
         this._dummy.scale.set(0, 0, 0)
       } else {
         visibleAgents++
-        const stride = Math.abs(Math.sin(t * 4.5 + h.phase)) * 0.14
+        const stride = Math.abs(Math.sin(t * 4.5 + h.phase)) * 0.05
         this._dummy.position.set(h.x, y + stride, h.z)
         this._dummy.rotation.set(0, Math.atan2(h.vx, h.vz), 0)
-        this._dummy.scale.setScalar(1.0)
+        this._dummy.scale.setScalar(h.scale)
       }
       this._dummy.updateMatrix()
       this._herdMesh.setMatrixAt(i, this._dummy.matrix)
     }
     this._herdMesh.instanceMatrix.needsUpdate = true
 
-    // Update walking human agent matrices + horizon culling
+    // Update walking human agent matrices + horizon culling (grounded at feet y = 0)
     for (let i = 0; i < this._walkers.length; i++) {
       const w = this._walkers[i]
       const y = sampleH(w.x, w.z)
-      if (cullOn && isOccluded(w.x, w.z, y + 2.0)) {
+      if (cullOn && isOccluded(w.x, w.z, y + 1.85)) {
         this._dummy.position.set(w.x, y - 10, w.z)
         this._dummy.scale.set(0, 0, 0)
       } else {
         visibleAgents++
-        const bob = Math.abs(Math.sin(t * 6.2 + w.phase)) * 0.08
+        const bob = Math.abs(Math.sin(t * 5.8 + w.phase)) * 0.035
         this._dummy.position.set(w.x, y + bob, w.z)
         this._dummy.rotation.set(0, Math.atan2(w.goalX - w.x, w.goalZ - w.z), 0)
-        this._dummy.scale.setScalar(1.0)
+        this._dummy.scale.setScalar(w.scale)
       }
       this._dummy.updateMatrix()
       this._walkerMesh.setMatrixAt(i, this._dummy.matrix)

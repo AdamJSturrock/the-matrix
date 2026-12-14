@@ -74,17 +74,18 @@ export class SimulationKernel {
     this._fpsFrames = 0
     this._fpsWindowMs = 0
 
-    // Start today at sunlit mid-morning local time at the default anchor (18:30 UTC)
-    // so first load opens in vivid daylight; user can scrub Time-of-Day freely to sunset/night.
+    // Start at the real current UTC moment in live 1x mode so Earth's day/night terminator,
+    // solar elevation, moon phase, and tides match the actual current moment on Earth.
     const initialDate = new Date()
-    initialDate.setUTCHours(18, 30, 0, 0)
+    this._lastLiveSyncMs = initialDate.getTime()
 
     // Shared simulation blackboard readable/writable by all subsystems
     this.worldState = {
       elapsedSimSec: 0,
       realElapsedSec: 0,
       simDate: initialDate,
-      timeScale: 60, // 60x real-time by default so sun/tides/satellites are visibly alive
+      timeScale: 1,
+      timeMode: 'live', // 'live' (wall-clock UTC synced) | 'custom' (user-scrubbed or time-warped)
       paused: false,
       anchor,
       anchorFrame: this.anchorFrame,
@@ -112,6 +113,7 @@ export class SimulationKernel {
         horizonCulling: true,
         horizonDebug: false,
         agents: true,
+        inertialOrbit: true,
       },
 
       // Active God's-Eye optical/sensor vision lens ('daylight' | 'flir' | 'nvg' | 'radar')
@@ -131,11 +133,13 @@ export class SimulationKernel {
       // Domain blackboards populated by their owning subsystems
       astronomy: {
         julianDate: 0,
+        gmst: 0,
         sunDirECEF: { x: 1, y: 0.3, z: 0 },
         moonDirECEF: { x: -1, y: 0.1, z: 0 },
         sunElevationDeg: 35,
         sunAzimuthDeg: 180,
         moonPhase: 0.5,
+        moonIllumination: 0.5,
         tideMeters: 0,
         tideRateMetersPerHr: 0,
       },
@@ -208,6 +212,102 @@ export class SimulationKernel {
 
   getSubsystems() {
     return this._subsystems
+  }
+
+  /**
+   * Set simulation time speed multiplier (0 = paused, 1 = real-time, 60 = 1 min/s, 3600 = 1 hr/s).
+   * Moving away from live 1x transitions `worldState.timeMode` to `'custom'`.
+   */
+  setTimeScale(scale) {
+    const ws = this.worldState
+    const numericScale = Number(scale)
+    if (!Number.isFinite(numericScale)) return ws.timeScale
+    if (numericScale <= 0) {
+      ws.paused = true
+      ws.timeMode = 'custom'
+    } else {
+      ws.paused = false
+      ws.timeScale = numericScale
+      if (numericScale !== 1) {
+        ws.timeMode = 'custom'
+      } else if (ws.timeMode === 'live') {
+        this._lastLiveSyncMs = ws.simDate.getTime()
+      }
+    }
+    this.events.emit('time:changed', {
+      simDate: ws.simDate,
+      timeScale: ws.timeScale,
+      paused: ws.paused,
+      timeMode: ws.timeMode,
+    })
+    return ws.timeScale
+  }
+
+  /**
+   * Resync simulation clock to the exact real current UTC moment at 1x live wall-clock speed.
+   */
+  syncToLiveNow() {
+    const ws = this.worldState
+    const now = new Date()
+    ws.simDate = now
+    ws.timeScale = 1
+    ws.paused = false
+    ws.timeMode = 'live'
+    this._lastLiveSyncMs = now.getTime()
+    this.events.emit('time:changed', {
+      simDate: ws.simDate,
+      timeScale: ws.timeScale,
+      paused: ws.paused,
+      timeMode: ws.timeMode,
+    })
+    return ws.simDate
+  }
+
+  /**
+   * Jump simulation clock to an explicit Date or ISO-8601 UTC timestamp in custom time mode.
+   */
+  setSimDate(dateOrIso) {
+    const ws = this.worldState
+    const next = dateOrIso instanceof Date ? new Date(dateOrIso.getTime()) : new Date(dateOrIso)
+    if (Number.isNaN(next.getTime())) return ws.simDate
+    ws.simDate = next
+    ws.timeMode = 'custom'
+    this.events.emit('time:changed', {
+      simDate: ws.simDate,
+      timeScale: ws.timeScale,
+      paused: ws.paused,
+      timeMode: ws.timeMode,
+    })
+    return ws.simDate
+  }
+
+  /**
+   * Move simulation date to a specific day of year (1..365, e.g. 80 = Mar Equinox,
+   * 172 = Jun Solstice, 266 = Sep Equinox, 355 = Dec Solstice) while keeping current UTC time of day.
+   */
+  setDayOfYear(dayOfYear) {
+    const ws = this.worldState
+    const day = Math.max(1, Math.min(366, Math.round(Number(dayOfYear) || 1)))
+    const cur = ws.simDate
+    ws.simDate = new Date(
+      Date.UTC(
+        cur.getUTCFullYear(),
+        0,
+        day,
+        cur.getUTCHours(),
+        cur.getUTCMinutes(),
+        cur.getUTCSeconds(),
+        cur.getUTCMilliseconds(),
+      ),
+    )
+    ws.timeMode = 'custom'
+    this.events.emit('time:changed', {
+      simDate: ws.simDate,
+      timeScale: ws.timeScale,
+      paused: ws.paused,
+      timeMode: ws.timeMode,
+    })
+    return ws.simDate
   }
 
   registerTelemetryProvider(id, fn) {
@@ -336,9 +436,28 @@ export class SimulationKernel {
   _stepSimulation(dt) {
     const ws = this.worldState
     if (!ws.paused) {
-      const scaledDt = dt * ws.timeScale
-      ws.elapsedSimSec += scaledDt
-      ws.simDate = new Date(ws.simDate.getTime() + scaledDt * 1000)
+      if (ws.timeMode === 'live' && ws.timeScale === 1) {
+        // Detect if a legacy caller externally mutated worldState.simDate (e.g. HUD time slider)
+        if (Math.abs(ws.simDate.getTime() - this._lastLiveSyncMs) > 1000) {
+          ws.timeMode = 'custom'
+          const scaledDt = dt * ws.timeScale
+          ws.elapsedSimSec += scaledDt
+          ws.simDate = new Date(ws.simDate.getTime() + scaledDt * 1000)
+        } else {
+          const nowMs = Date.now()
+          const deltaSec = Math.max(0, (nowMs - this._lastLiveSyncMs) / 1000)
+          ws.elapsedSimSec += deltaSec > 5 ? dt : deltaSec
+          ws.simDate = new Date(nowMs)
+          this._lastLiveSyncMs = nowMs
+        }
+      } else {
+        if (ws.timeMode === 'live' && ws.timeScale !== 1) {
+          ws.timeMode = 'custom'
+        }
+        const scaledDt = dt * ws.timeScale
+        ws.elapsedSimSec += scaledDt
+        ws.simDate = new Date(ws.simDate.getTime() + scaledDt * 1000)
+      }
     }
 
     for (const sub of this._subsystems) {
