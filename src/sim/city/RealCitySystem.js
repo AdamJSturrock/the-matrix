@@ -302,6 +302,9 @@ export class RealCitySystem extends Subsystem {
   // =========================================================================
 
   _createSharedBuildingMaterial() {
+    if (!this._facadeAtlas) {
+      this._facadeAtlas = createCityFacadeAtlas()
+    }
     const mat = new THREE.MeshStandardNodeMaterial({
       roughness: 0.6,
       metalness: 0.24,
