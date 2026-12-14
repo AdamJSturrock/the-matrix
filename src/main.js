@@ -10,6 +10,7 @@ import { AuroraSim } from './sim/astronomy/AuroraSim.js'
 import { PlanetSystem } from './sim/planet/PlanetSystem.js'
 import { WeatherSim } from './sim/weather/WeatherSim.js'
 import { RealCitySystem } from './sim/city/RealCitySystem.js'
+import { RealForestSystem } from './sim/vegetation/RealForestSystem.js'
 import { HorizonGrassSystem } from './sim/flora/HorizonGrassSystem.js'
 import { WeedsHabitats } from './sim/flora/WeedsHabitats.js'
 import { ProcForest } from './sim/flora/ProcForest.js'
@@ -181,12 +182,17 @@ async function bootstrap() {
 
   // Assemble the modular SimulationKernel and register all subsystems in one line each
   const kernel = new SimulationKernel({ renderer, scene, camera })
+  const realCity = new RealCitySystem()
+  const realForest = new RealForestSystem()
+  realCity.setForestSystem(realForest)
+
   kernel
     .register(new AstronomySim())
     .register(new AuroraSim())
     .register(new PlanetSystem())
     .register(new WeatherSim())
-    .register(new RealCitySystem())
+    .register(realCity)
+    .register(realForest)
     .register(new HorizonGrassSystem())
     .register(new WeedsHabitats())
     .register(new ProcForest())

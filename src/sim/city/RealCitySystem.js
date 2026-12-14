@@ -35,7 +35,7 @@ import { PbfReader } from 'pbf'
 import { VectorTile, classifyRings } from '@mapbox/vector-tile'
 import { Earcut } from 'three/src/extras/Earcut.js'
 import { Subsystem } from '../../core/Subsystem.js'
-import { DEG2RAD, R_EARTH, TAU, clamp as clampJS, latLonAltToECEF } from '../../core/constants.js'
+import { DEG2RAD, R_EARTH, TAU, clamp as clampJS, fbm2D, latLonAltToECEF } from '../../core/constants.js'
 import {
   CITY_FACADE_CONSTANTS,
   evalCrownGlassNormalTSL,
@@ -43,12 +43,19 @@ import {
   evalMasonryWeatheringTSL,
 } from './cityFacadeTSL.js'
 import { createCityFacadeAtlas } from './cityFacadeAtlas.js'
+import {
+  SPECIES_BIRCH,
+  SPECIES_BROADLEAF,
+  SPECIES_CONIFER,
+  pointInAnyPolyUV,
+  pointNearAnyRoadUV,
+} from '../vegetation/RealForestSystem.js'
 
 const CITY_ZOOM = 14
 const MAX_MERC_LAT = 85.05112878
 const MAX_VERTS_PER_MESH = 60_000
 const MAX_TREES_PER_TILE = 350
-const MAX_PROC_TREES_PER_TILE = 180
+const MAX_PROC_TREES_PER_TILE = 280
 const MAX_PARK_SITES_PER_TILE = 180
 const ROAD_SUBDIV_METERS = 36.0
 const DEM_PROBE_UVS = [
@@ -78,8 +85,57 @@ const ROAD_TIERS = {
 }
 
 const LANDCOVER_TREE_CLASSES = new Set(['wood', 'forest', 'grass'])
-const LANDCOVER_TREE_SUBCLASSES = new Set(['park', 'wood', 'forest', 'garden'])
-const NATURAL_TREE_CLASSES = new Set(['wood', 'forest', 'scrub', 'heath', 'grassland', 'meadow', 'park', 'garden'])
+const LANDCOVER_TREE_SUBCLASSES = new Set([
+  'park',
+  'wood',
+  'forest',
+  'garden',
+  'recreation_ground',
+  'cemetery',
+  'grass',
+])
+const LANDUSE_PARK_CLASSES = new Set([
+  'park',
+  'meadow',
+  'grass',
+  'cemetery',
+  'recreation_ground',
+  'garden',
+  'village_green',
+  'orchard',
+  'allotments',
+])
+const NATURAL_TREE_CLASSES = new Set([
+  'wood',
+  'forest',
+  'scrub',
+  'heath',
+  'grassland',
+  'meadow',
+  'park',
+  'garden',
+])
+const PAVED_LANDUSE_CLASSES = new Set([
+  'industrial',
+  'commercial',
+  'retail',
+  'railway',
+  'quarry',
+  'garages',
+  'parking',
+  'construction',
+])
+const ROAD_CLIP_WIDTHS = {
+  motorway: 16,
+  trunk: 13,
+  primary: 12,
+  secondary: 10,
+  tertiary: 8,
+  minor: 7,
+  residential: 7,
+  service: 5,
+  rail: 6,
+}
 
 const GLASS_PALETTE = [
   [0.14, 0.24, 0.38], // Deep steel-blue glass
@@ -232,6 +288,7 @@ export class RealCitySystem extends Subsystem {
   constructor() {
     super({ id: 'cities', label: 'Live 3D Cities', priority: 32 })
     this._group = null
+    this._forestSystem = null
     this._buildingMat = null
     this._waterMat = null
     this._roadMat = null
@@ -286,14 +343,28 @@ export class RealCitySystem extends Subsystem {
       ws.cities = {
         treeSites: [],
         parkSites: [],
+        tileMasks: new Map(),
         siteVersion: 0,
+        maskVersion: 0,
         procTreesActive: false,
+        realForestActive: false,
       }
     } else {
       if (!Array.isArray(ws.cities.treeSites)) ws.cities.treeSites = []
       if (!Array.isArray(ws.cities.parkSites)) ws.cities.parkSites = []
+      if (!(ws.cities.tileMasks instanceof Map)) ws.cities.tileMasks = new Map()
       if (typeof ws.cities.siteVersion !== 'number') ws.cities.siteVersion = 0
+      if (typeof ws.cities.maskVersion !== 'number') ws.cities.maskVersion = 0
       if (typeof ws.cities.procTreesActive !== 'boolean') ws.cities.procTreesActive = false
+      if (typeof ws.cities.realForestActive !== 'boolean') ws.cities.realForestActive = false
+    }
+  }
+
+  /** Optional direct link to RealForestSystem for synchronized frame uniform & mask handoff. */
+  setForestSystem(forestSystem) {
+    this._forestSystem = forestSystem ?? null
+    if (this._forestSystem && this.ctx?.worldState?.cities) {
+      this.ctx.worldState.cities.realForestActive = true
     }
   }
 
@@ -926,6 +997,7 @@ export class RealCitySystem extends Subsystem {
       rebuiltWithDem: false,
       treeSites: null,
       parkSites: null,
+      tileMask: null,
       siteRevision: 0,
     }
     this._tiles.set(key, rec)
@@ -1028,7 +1100,10 @@ export class RealCitySystem extends Subsystem {
     swapMesh('waterMesh', built.waterGeo, this._waterMat, 'RealWater', false, false)
     swapMesh('roadMesh', built.roadGeo, this._roadMat, 'RealRoad', false, true)
     swapMesh('treeMesh', built.treeGeo, this._treeMat, 'RealTrees', true, true)
-    if (rec.treeMesh && this.ctx?.worldState?.cities?.procTreesActive) {
+    if (
+      rec.treeMesh &&
+      (this.ctx?.worldState?.cities?.realForestActive || this.ctx?.worldState?.cities?.procTreesActive)
+    ) {
       rec.treeMesh.visible = false
     }
 
@@ -1040,6 +1115,7 @@ export class RealCitySystem extends Subsystem {
     rec.hasWater = Boolean(built.waterGeo)
     rec.treeSites = built.treeSites || []
     rec.parkSites = built.parkSites || []
+    rec.tileMask = built.tileMask || null
   }
 
   // =========================================================================
@@ -1074,6 +1150,7 @@ export class RealCitySystem extends Subsystem {
       centerECEF,
       tileMeters,
       procTreesActive: Boolean(ws.cities?.procTreesActive),
+      realForestActive: Boolean(ws.cities?.realForestActive || this._forestSystem),
     }
 
     // Parse all real OpenFreeMap vector layers from the same VectorTile in ONE pass!
@@ -1086,6 +1163,10 @@ export class RealCitySystem extends Subsystem {
       vt.layers['landuse'],
       vt.layers['natural'],
       vt.layers['water'],
+      vt.layers['building'],
+      vt.layers['transportation'],
+      vt.layers['aeroway'],
+      bldg.count,
       ctxTile,
     )
 
@@ -1095,7 +1176,8 @@ export class RealCitySystem extends Subsystem {
       !roads.geo &&
       !trees.geo &&
       trees.treeSites.length === 0 &&
-      trees.parkSites.length === 0
+      trees.parkSites.length === 0 &&
+      !trees.tileMask
     ) {
       return null
     }
@@ -1112,6 +1194,7 @@ export class RealCitySystem extends Subsystem {
       treeCount: trees.count,
       treeSites: trees.treeSites,
       parkSites: trees.parkSites,
+      tileMask: trees.tileMask,
     }
   }
 
@@ -1839,99 +1922,31 @@ export class RealCitySystem extends Subsystem {
     return { geo, segCount }
   }
 
-  // --- Layer 4: Real 3D Parks & Forests (`landcover` + `park` + `landuse` + `natural`, clipped cleanly out of water!) ---
-  _buildTreesGeo(landcoverLayer, parkLayer, landuseLayer, naturalLayer, waterLayer, t) {
-    const { tx, ty, basis, south, sampleElev, midGround, centerECEF, procTreesActive } = t
+  // --- Layer 4: Real 3D Parks, Woodlands & Tile Exclusion Masks (`landcover` + `park` + `landuse` + `natural`, strictly clipped out of water, buildings & roads!) ---
+  _buildTreesGeo(
+    landcoverLayer,
+    parkLayer,
+    landuseLayer,
+    naturalLayer,
+    waterLayer,
+    buildingLayer,
+    transportationLayer,
+    aerowayLayer,
+    buildingCount,
+    t,
+  ) {
+    const { tx, ty, basis, south, sampleElev, midGround, centerECEF, tileMeters, procTreesActive, realForestActive } = t
+    const useProceduralForest = Boolean(realForestActive || procTreesActive)
+    const invTileMeters = 1 / Math.max(100, tileMeters || 1500)
 
-    // Collect qualifying forest / wood / grass / park / natural polygons with fast AABBs
-    const polys = []
-    const collectLayer = (layer, mode) => {
+    // Helper: collect polygon rings + UV AABBs from any MVT layer
+    const collectPolyLayer = (layer, out, filterFn) => {
       if (!layer || layer.length === 0) return
       for (let i = 0; i < layer.length; i++) {
         const f = layer.feature(i)
         if (f.type !== 3) continue
-        const props = f.properties
-        const cls = props.class ?? ''
-        const sub = props.subclass ?? ''
-
-        let density = 0
-        let kind = 'park'
-        if (mode === 'landcover') {
-          if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
-            density = 1.0
-            kind = 'forest'
-          } else if (sub === 'park' || sub === 'garden') {
-            density = 0.85
-            kind = 'park'
-          } else if (cls === 'grass') {
-            density = 0.52
-            kind = 'park'
-          } else if (!LANDCOVER_TREE_CLASSES.has(cls) && !LANDCOVER_TREE_SUBCLASSES.has(sub)) {
-            continue
-          }
-        } else if (mode === 'park') {
-          density = 0.78
-          kind = 'park'
-        } else if (mode === 'landuse') {
-          if (cls === 'forest' || cls === 'wood' || sub === 'forest' || sub === 'wood') {
-            density = 0.95
-            kind = 'forest'
-          } else if (cls === 'park' || cls === 'meadow' || cls === 'grass' || sub === 'park' || sub === 'garden' || sub === 'meadow') {
-            density = 0.72
-            kind = 'park'
-          } else {
-            continue
-          }
-        } else if (mode === 'natural') {
-          if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
-            density = 0.98
-            kind = 'forest'
-          } else if (NATURAL_TREE_CLASSES.has(cls) || NATURAL_TREE_CLASSES.has(sub)) {
-            density = 0.5
-            kind = 'park'
-          } else {
-            continue
-          }
-        }
-        if (density <= 0) continue
-
-        const extent = f.extent || 4096
-        const invExt = 1 / extent
-        const classified = classifyRings(f.loadGeometry())
-        for (let pi = 0; pi < classified.length; pi++) {
-          const rings = classified[pi]
-          const outer = rings[0]
-          if (!outer || outer.length < 3) continue
-          let minU = Infinity
-          let maxU = -Infinity
-          let minV = Infinity
-          let maxV = -Infinity
-          for (let k = 0; k < outer.length; k++) {
-            const u = outer[k].x * invExt
-            const v = outer[k].y * invExt
-            if (u < minU) minU = u
-            if (u > maxU) maxU = u
-            if (v < minV) minV = v
-            if (v > maxV) maxV = v
-          }
-          if (maxU < 0 || minU > 1 || maxV < 0 || minV > 1) continue
-          polys.push({ rings, invExt, minU, maxU, minV, maxV, density, kind })
-        }
-      }
-    }
-
-    collectLayer(landcoverLayer, 'landcover')
-    collectLayer(parkLayer, 'park')
-    collectLayer(landuseLayer, 'landuse')
-    collectLayer(naturalLayer, 'natural')
-    if (polys.length === 0) return { geo: null, count: 0, treeSites: [], parkSites: [] }
-
-    // Collect water exclusion polygons so trees & wildflowers NEVER spawn inside rivers, bays, or park ponds!
-    const waterPolys = []
-    if (waterLayer && waterLayer.length > 0) {
-      for (let i = 0; i < waterLayer.length; i++) {
-        const f = waterLayer.feature(i)
-        if (f.type !== 3) continue
+        const meta = filterFn ? filterFn(f.properties) : true
+        if (!meta) continue
         const invExt = 1 / (f.extent || 4096)
         const classified = classifyRings(f.loadGeometry())
         for (let pi = 0; pi < classified.length; pi++) {
@@ -1948,21 +1963,172 @@ export class RealCitySystem extends Subsystem {
             if (v > maxV) maxV = v
           }
           if (maxU < 0 || minU > 1 || maxV < 0 || minV > 1) continue
-          waterPolys.push({ rings, invExt, minU, maxU, minV, maxV })
+          if (typeof meta === 'object') {
+            out.push({ rings, invExt, minU, maxU, minV, maxV, ...meta })
+          } else {
+            out.push({ rings, invExt, minU, maxU, minV, maxV })
+          }
         }
       }
     }
 
-    // Deterministically scatter real tree sites & park/meadow flora sites across a 32x32 jittered grid
-    // traversed in uniform coprime order so parks & forests fill naturally without spawning in water!
-    const GRID = 32
-    const TOTAL_CELLS = GRID * GRID // 1024; gcd(257, 1024) = 1
-    const maxTrees = procTreesActive ? MAX_PROC_TREES_PER_TILE : MAX_TREES_PER_TILE
+    // 1) Qualifying Urban Park, Woodland, Forest, Grass, Cemetery & Recreation Ground polygons
+    const polys = []
+    collectPolyLayer(landcoverLayer, polys, (props) => {
+      const cls = props.class ?? ''
+      const sub = props.subclass ?? ''
+      if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
+        return { density: 1.0, kind: 'forest' }
+      }
+      if (sub === 'park' || sub === 'garden' || sub === 'cemetery' || sub === 'recreation_ground') {
+        return { density: sub === 'cemetery' ? 0.72 : 0.86, kind: 'park' }
+      }
+      if (cls === 'grass') {
+        return { density: 0.54, kind: 'park' }
+      }
+      if (LANDCOVER_TREE_CLASSES.has(cls) || LANDCOVER_TREE_SUBCLASSES.has(sub)) {
+        return { density: 0.65, kind: 'park' }
+      }
+      return null
+    })
+    collectPolyLayer(parkLayer, polys, () => ({ density: 0.82, kind: 'park' }))
+    collectPolyLayer(landuseLayer, polys, (props) => {
+      const cls = props.class ?? ''
+      const sub = props.subclass ?? ''
+      if (cls === 'forest' || cls === 'wood' || sub === 'forest' || sub === 'wood') {
+        return { density: 0.96, kind: 'forest' }
+      }
+      if (LANDUSE_PARK_CLASSES.has(cls) || LANDUSE_PARK_CLASSES.has(sub)) {
+        const dens =
+          cls === 'cemetery' || sub === 'cemetery'
+            ? 0.70
+            : cls === 'recreation_ground' || sub === 'recreation_ground'
+              ? 0.56
+              : 0.78
+        return { density: dens, kind: 'park' }
+      }
+      return null
+    })
+    collectPolyLayer(naturalLayer, polys, (props) => {
+      const cls = props.class ?? ''
+      const sub = props.subclass ?? ''
+      if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
+        return { density: 0.98, kind: 'forest' }
+      }
+      if (NATURAL_TREE_CLASSES.has(cls) || NATURAL_TREE_CLASSES.has(sub)) {
+        return { density: 0.55, kind: 'park' }
+      }
+      return null
+    })
+
+    // 2) Water exclusion polygons (rivers, lakes, bays, oceans, park ponds -> ZERO wet trees!)
+    const waterPolys = []
+    collectPolyLayer(waterLayer, waterPolys, null)
+
+    // 3) Building footprint exclusion polygons (fast AABB + ring clip so ZERO trees poke through walls!)
+    const buildingPolys = []
+    if (buildingLayer && buildingLayer.length > 0) {
+      const maxMaskBldgs = Math.min(buildingLayer.length, 900)
+      for (let i = 0; i < maxMaskBldgs; i++) {
+        const f = buildingLayer.feature(i)
+        if (f.type !== 3) continue
+        if (f.properties.hide_3d) continue
+        const invExt = 1 / (f.extent || 4096)
+        const rings = f.loadGeometry()
+        const outer = rings[0]
+        if (!outer || outer.length < 3) continue
+        let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity
+        for (let k = 0; k < outer.length; k++) {
+          const u = outer[k].x * invExt
+          const v = outer[k].y * invExt
+          if (u < minU) minU = u
+          if (u > maxU) maxU = u
+          if (v < minV) minV = v
+          if (v > maxV) maxV = v
+        }
+        if (maxU < 0 || minU > 1 || maxV < 0 || minV > 1) continue
+        // Small footprints use fast AABB; larger buildings keep exact outer ring
+        const isLarge = (maxU - minU) > 0.03 || (maxV - minV) > 0.03
+        buildingPolys.push(
+          isLarge
+            ? { rings: [outer], invExt, minU, maxU, minV, maxV, aabbOnly: false }
+            : { minU, maxU, minV, maxV, aabbOnly: true },
+        )
+      }
+    }
+
+    // 4) Road / rail exclusion capsules [u0, v0, u1, v1, halfWUV] so ZERO trees spawn on asphalt!
+    const roadSegs = []
+    if (transportationLayer && transportationLayer.length > 0) {
+      for (let i = 0; i < transportationLayer.length && roadSegs.length < 5000; i++) {
+        const f = transportationLayer.feature(i)
+        if (f.type !== 2) continue
+        const props = f.properties
+        if (props.brunnel === 'tunnel') continue
+        const wM = ROAD_CLIP_WIDTHS[props.class]
+        if (!wM) continue
+        const halfWUV = (wM * 0.5 + 3.0) * invTileMeters
+        const invExt = 1 / (f.extent || 4096)
+        const lines = f.loadGeometry()
+        for (let li = 0; li < lines.length; li++) {
+          const line = lines[li]
+          for (let k = 0; k < line.length - 1; k++) {
+            roadSegs.push(
+              line[k].x * invExt,
+              line[k].y * invExt,
+              line[k + 1].x * invExt,
+              line[k + 1].y * invExt,
+              halfWUV,
+            )
+          }
+        }
+      }
+    }
+
+    // 5) Paved urban / industrial / airport landuse exclusion polygons for wilderness forests
+    const pavedPolys = []
+    collectPolyLayer(landuseLayer, pavedPolys, (props) => {
+      const cls = props.class ?? ''
+      const sub = props.subclass ?? ''
+      return PAVED_LANDUSE_CLASSES.has(cls) || PAVED_LANDUSE_CLASSES.has(sub)
+    })
+    collectPolyLayer(aerowayLayer, pavedPolys, null)
+
+    const bldgMarginUV = 3.0 * invTileMeters
+    const tileMask =
+      waterPolys.length > 0 ||
+      buildingPolys.length > 0 ||
+      roadSegs.length > 0 ||
+      pavedPolys.length > 0 ||
+      polys.length > 0 ||
+      buildingCount > 0
+        ? {
+            tx,
+            ty,
+            waterPolys,
+            buildingPolys,
+            roadSegs,
+            pavedPolys,
+            parkPolys: polys,
+            buildingCount,
+            bldgMarginUV,
+            revision: 0,
+          }
+        : null
+
+    if (polys.length === 0) return { geo: null, count: 0, treeSites: [], parkSites: [], tileMask }
+
+    // Deterministically scatter organically clumped multi-species groves across a 36x36 jittered grid
+    // traversed in uniform coprime order so Central Park, Hyde Park, Bois de Boulogne, Golden Gate Park
+    // have rich groves, sunlit clearings & shoreline trees while strictly clipped out of water/roads/buildings!
+    const GRID = 36
+    const TOTAL_CELLS = GRID * GRID // 1296; gcd(257, 1296) = 1
+    const maxTrees = useProceduralForest ? MAX_PROC_TREES_PER_TILE : MAX_TREES_PER_TILE
     const startOffset = ((tx * 73 + ty * 137) & 511) % TOTAL_CELLS
     const rawTreeSites = []
     const treeSites = []
     const parkSites = []
-    const WATER_PROX_MARGIN = 0.025
+    const WATER_PROX_MARGIN = 0.028
 
     for (
       let step = 0;
@@ -1974,10 +2140,10 @@ export class RealCitySystem extends Subsystem {
       const gy = (cellIdx / GRID) | 0
       const jx = hashSeed(tx * 41.3 + gx * 1.73, ty * 19.7 + gy * 2.41)
       const jy = hashSeed(tx * 23.9 + gx * 3.17, ty * 53.1 + gy * 1.29)
-      const u = (gx + 0.14 + jx * 0.72) / GRID
-      const v = (gy + 0.14 + jy * 0.72) / GRID
+      const u = (gx + 0.12 + jx * 0.76) / GRID
+      const v = (gy + 0.12 + jy * 0.76) / GRID
 
-      // Reject points inside any river / bay / pond polygon & detect shoreline/riparian proximity
+      // Strict water polygon rejection & riparian shoreline proximity detection
       let inWater = false
       let nearWater = false
       for (let wi = 0; wi < waterPolys.length; wi++) {
@@ -1990,7 +2156,9 @@ export class RealCitySystem extends Subsystem {
         ) {
           nearWater = true
         }
-        if (u < wp.minU || u > wp.maxU || v < wp.minV || v > wp.maxV) continue
+        if (u < wp.minU - 0.004 || u > wp.maxU + 0.004 || v < wp.minV - 0.004 || v > wp.maxV + 0.004) {
+          continue
+        }
         if (pointInRingUV(u, v, wp.rings[0], wp.invExt)) {
           let onIsland = false
           for (let ri = 1; ri < wp.rings.length; ri++) {
@@ -2031,37 +2199,54 @@ export class RealCitySystem extends Subsystem {
 
       if (bestDensity <= 0) continue
 
+      // Strictly reject park buildings (boathouses, museums, pavilions) and park roads!
+      if (pointInAnyPolyUV(u, v, buildingPolys, bldgMarginUV)) continue
+      if (pointNearAnyRoadUV(u, v, roadSegs)) continue
+
       const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, u, v)
       const gElev = sampleElev ? sampleElev(ll.latDeg, ll.lonDeg) : midGround
-      if (gElev < -0.5) continue
-      const groundElev = Math.max(0, gElev)
+      if (gElev < 0.35) continue
+      const groundElev = gElev
 
       const seed = hashSeed(tx * 17.9 + u * 500, ty * 31.3 + v * 500)
       const seed2 = hashSeed(seed * 91.7 + gx * 3.1, gy * 13.3 + ty * 7.7)
       const seed3 = hashSeed(seed * 47.1 + gy * 5.3, gx * 29.7 + tx * 11.1)
       const densRoll = hashSeed(tx * 67.1 + gx * 5.1, ty * 89.3 + gy * 7.3)
 
+      // Coherent organic grove clumping so parks have lush wooded groves + open sunlit lawns!
+      const groveNoise = fbm2D((tx + u) * 5.5, (ty + v) * 5.5, 3, 2713)
+      const clumpedDensity =
+        bestKind === 'forest'
+          ? clampJS(bestDensity * (0.65 + groveNoise * 0.55), 0, 1)
+          : clampJS(bestDensity * (0.28 + groveNoise * 0.95), 0, 1)
+
       let spawnedTree = false
-      if (treeSites.length < maxTrees && densRoll <= bestDensity) {
-        // Biome- & climate-aware species distribution:
-        // 0 = English Oak, 1 = Scots Pine, 2 = Silver Birch, 3 = Monterey Cypress
+      if (treeSites.length < maxTrees && densRoll <= clumpedDensity) {
+        // Multi-species distribution across our 3 RealForestSystem archetypes:
+        //   SPECIES_CONIFER   (0) = Alpine Conifer (Spruce / Pine)
+        //   SPECIES_BROADLEAF (1) = Temperate Broadleaf (Oak / Maple)
+        //   SPECIES_BIRCH     (2) = Park & Riparian Birch / Poplar
         const absLat = Math.abs(ll.latDeg)
-        const groveRoll = hashSeed(
-          Math.floor((tx + u) * 8) * 19.3 + seed2 * 0.55,
-          Math.floor((ty + v) * 8) * 37.1 + seed3 * 0.55,
-        )
-        let speciesIdx = 0
-        if (groundElev > 420 || absLat > 52) {
-          speciesIdx = groveRoll < 0.58 ? 1 : groveRoll < 0.88 ? 2 : 0
-        } else if ((nearWater || groundElev < 45) && absLat < 46) {
-          speciesIdx = groveRoll < 0.34 ? 3 : groveRoll < 0.62 ? 0 : groveRoll < 0.84 ? 1 : 2
+        const standNoise = fbm2D((tx + u) * 9.0 + 3.1, (ty + v) * 9.0 - 5.7, 2, 4931)
+        const groveRoll = clampJS(standNoise * 0.62 + seed2 * 0.38, 0, 0.9999)
+
+        let speciesIdx = SPECIES_BROADLEAF
+        if (groundElev > 520 || absLat > 55) {
+          speciesIdx =
+            groveRoll < 0.58 ? SPECIES_CONIFER : groveRoll < 0.86 ? SPECIES_BIRCH : SPECIES_BROADLEAF
+        } else if (nearWater) {
+          speciesIdx =
+            groveRoll < 0.48 ? SPECIES_BIRCH : groveRoll < 0.86 ? SPECIES_BROADLEAF : SPECIES_CONIFER
         } else if (bestKind === 'forest') {
-          speciesIdx = groveRoll < 0.35 ? 1 : groveRoll < 0.65 ? 0 : groveRoll < 0.86 ? 2 : 3
+          speciesIdx =
+            groveRoll < 0.38 ? SPECIES_CONIFER : groveRoll < 0.78 ? SPECIES_BROADLEAF : SPECIES_BIRCH
         } else {
-          speciesIdx = groveRoll < 0.36 ? 0 : groveRoll < 0.62 ? 2 : groveRoll < 0.82 ? 3 : 1
+          // Landmark urban parks (Central Park, Hyde Park, Bois de Boulogne, Golden Gate Park)
+          speciesIdx =
+            groveRoll < 0.52 ? SPECIES_BROADLEAF : groveRoll < 0.82 ? SPECIES_BIRCH : SPECIES_CONIFER
         }
 
-        const scale = 0.74 + seed * 0.56
+        const scale = 0.72 + seed * 0.58
         const rotY = seed2 * TAU
         const ecef = latLonAltToECEF(ll.latDeg, ll.lonDeg, groundElev - 0.45)
 
@@ -2074,6 +2259,8 @@ export class RealCitySystem extends Subsystem {
           rotY,
           speciesIdx,
           tint: seed3,
+          nearWater,
+          layer: 'park',
         })
         rawTreeSites.push({ u, v, seed, ll, groundElev })
         spawnedTree = true
@@ -2100,13 +2287,13 @@ export class RealCitySystem extends Subsystem {
     }
 
     if (treeSites.length === 0 && parkSites.length === 0) {
-      return { geo: null, count: 0, treeSites, parkSites }
+      return { geo: null, count: 0, treeSites, parkSites, tileMask }
     }
 
-    // When ProcForest renders real multi-species ProcThreeTree meshes in Real Earth mode,
-    // skip building the old primitive 2-tier cone geometry completely!
-    if (procTreesActive || rawTreeSites.length === 0) {
-      return { geo: null, count: treeSites.length, treeSites, parkSites }
+    // RealForestSystem (and/or ProcForest) owns Real-Earth 3D multi-species trees ->
+    // completely skip the old primitive placeholder tree geometry!
+    if (useProceduralForest || rawTreeSites.length === 0) {
+      return { geo: null, count: treeSites.length, treeSites, parkSites, tileMask }
     }
 
     // Fallback primitive tree mesh only when ProcForest is unavailable
@@ -2265,7 +2452,7 @@ export class RealCitySystem extends Subsystem {
       treeCount++
     }
 
-    if (indices.length === 0) return { geo: null, count: treeSites.length, treeSites, parkSites }
+    if (indices.length === 0) return { geo: null, count: treeSites.length, treeSites, parkSites, tileMask }
 
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
@@ -2278,7 +2465,7 @@ export class RealCitySystem extends Subsystem {
         ? new THREE.Uint32BufferAttribute(indices, 1)
         : new THREE.Uint16BufferAttribute(indices, 1),
     )
-    return { geo, count: treeCount, treeSites, parkSites }
+    return { geo, count: treeCount, treeSites, parkSites, tileMask }
   }
 
   // =========================================================================
@@ -2301,6 +2488,7 @@ export class RealCitySystem extends Subsystem {
     rec.probeElevs = null
     rec.treeSites = null
     rec.parkSites = null
+    rec.tileMask = null
   }
 
   _publishCityFloraSites(ws, readyTiles) {
@@ -2308,8 +2496,11 @@ export class RealCitySystem extends Subsystem {
       ws.cities = {
         treeSites: [],
         parkSites: [],
+        tileMasks: new Map(),
         siteVersion: 0,
+        maskVersion: 0,
         procTreesActive: false,
+        realForestActive: false,
       }
     }
     readyTiles.sort((a, b) => a.priority - b.priority)
@@ -2323,6 +2514,9 @@ export class RealCitySystem extends Subsystem {
 
     const treeSites = []
     const parkSites = []
+    const tileMasks = ws.cities.tileMasks instanceof Map ? ws.cities.tileMasks : new Map()
+    tileMasks.clear()
+
     for (let i = 0; i < readyTiles.length; i++) {
       const r = readyTiles[i]
       if (r.treeSites && r.treeSites.length > 0) {
@@ -2331,10 +2525,16 @@ export class RealCitySystem extends Subsystem {
       if (r.parkSites && r.parkSites.length > 0) {
         for (let j = 0; j < r.parkSites.length; j++) parkSites.push(r.parkSites[j])
       }
+      if (r.tileMask) {
+        r.tileMask.revision = r.siteRevision
+        tileMasks.set(r.key, r.tileMask)
+      }
     }
     ws.cities.treeSites = treeSites
     ws.cities.parkSites = parkSites
+    ws.cities.tileMasks = tileMasks
     ws.cities.siteVersion = (ws.cities.siteVersion ?? 0) + 1
+    ws.cities.maskVersion = (ws.cities.maskVersion ?? 0) + 1
   }
 
   render(renderer, scene, camera, worldState) {
@@ -2352,7 +2552,9 @@ export class RealCitySystem extends Subsystem {
         if (ws.cities) {
           ws.cities.treeSites = []
           ws.cities.parkSites = []
+          ws.cities.tileMasks?.clear?.()
           ws.cities.siteVersion = (ws.cities.siteVersion ?? 0) + 1
+          ws.cities.maskVersion = (ws.cities.maskVersion ?? 0) + 1
         }
       }
       this.stats.activeTiles = 0
@@ -2373,8 +2575,21 @@ export class RealCitySystem extends Subsystem {
     this._uBasisSouth.value.set(af.south.x, af.south.y, af.south.z)
     this._uTime.value = ws.realElapsedSec ?? 0
 
+    if (this._forestSystem) {
+      this._forestSystem.updateFrameParams({
+        time: ws.realElapsedSec ?? 0,
+        sunDirECEF: s,
+        camAlt: ws.camera.altitude,
+        camLatDeg: ws.camera.latDeg,
+        camLonDeg: ws.camera.lonDeg,
+        windVector: ws.weather?.windVector,
+        windSpeedMs: ws.weather?.windSpeedMs,
+        stormIndex: ws.weather?.stormIndex,
+      })
+    }
+
     const showWater = Boolean(ws.toggles.water)
-    const procTreesActive = Boolean(ws.cities?.procTreesActive)
+    const procTreesActive = Boolean(ws.cities?.realForestActive || ws.cities?.procTreesActive || this._forestSystem)
 
     const { tx: cx, ty: cy } = latLonToTileXY(ws.camera.latDeg, ws.camera.lonDeg, CITY_ZOOM)
     const n = 1 << CITY_ZOOM

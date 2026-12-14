@@ -642,6 +642,12 @@ export class ProcForest extends Subsystem {
 
     if (isRealEarth) {
       if (this._group) this._group.visible = false
+      // When RealForestSystem owns Real-Earth multi-species instanced forests (parks + wilderness),
+      // yield Real-Earth rendering cleanly so zero duplicate trees overlap at the same coordinates.
+      if (ws.cities?.realForestActive) {
+        if (this._realGroup) this._realGroup.visible = false
+        return
+      }
       const showReal = Boolean(ws.toggles.cities) && ws.camera.altitude < 12_000
       const siteVersion = ws.cities?.siteVersion ?? -1
 
