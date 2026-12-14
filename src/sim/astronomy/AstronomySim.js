@@ -709,6 +709,13 @@ export class AstronomySim extends Subsystem {
     this._hemiLight.intensity =
       lerp(0.24, 0.64, dayT) * (1 - spaceFade * 0.65) * lerp(1.0, 0.74, stormIndex * inAtmo) +
       flashPulse * 1.45
+
+    // Smoothly modulate scene PMREM sky IBL intensity with solar elevation, orbital altitude & storms
+    scene.environmentIntensity =
+      lerp(0.18, 1.05, dayT) * (1 - spaceFade * 0.72) * (1 - stormIndex * 0.35)
+    if (scene.environmentRotation && Math.hypot(sunScene.x, sunScene.z) > 1e-4) {
+      scene.environmentRotation.set(0, Math.atan2(-sunScene.z, sunScene.x), 0)
+    }
   }
 
   getTelemetry() {

@@ -15,6 +15,7 @@ import {
   length,
   max,
   mix,
+  mod,
   normalLocal,
   normalWorld,
   normalWorldGeometry,
@@ -23,9 +24,11 @@ import {
   pow,
   sin,
   smoothstep,
+  texture,
   transformNormalToView,
   uniform,
   varying,
+  vec2,
   vec3,
 } from 'three/tsl'
 import { PbfReader } from 'pbf'
@@ -39,6 +42,7 @@ import {
   evalInteriorRoomTSL,
   evalMasonryWeatheringTSL,
 } from './cityFacadeTSL.js'
+import { createCityFacadeAtlas } from './cityFacadeAtlas.js'
 
 const CITY_ZOOM = 14
 const MAX_MERC_LAT = 85.05112878
@@ -271,6 +275,7 @@ export class RealCitySystem extends Subsystem {
       this._uBasisSouth.value.set(af.south.x, af.south.y, af.south.z)
     }
 
+    this._facadeAtlas = createCityFacadeAtlas()
     this._buildingMat = this._createSharedBuildingMaterial()
     this._waterMat = this._createSharedWaterMaterial()
     this._roadMat = this._createSharedRoadMaterial()
@@ -304,11 +309,46 @@ export class RealCitySystem extends Subsystem {
 
     // aColor = linear RGB architectural color (from real OSM colour or height palette)
     // aMeta  = (buildingHeightM, localYAboveBaseM, surfaceType [0=wall, 0.35=crown, 1=roof], seed01)
+    // aStyle = integer tile index (0..4 facade style, 6 flat roof, 7 standing-seam pitched roof)
     // aLocalXZ = (wallPerimeterMeters or roofLX, roofLZ)
     const vColor = varying(attribute('aColor', 'vec3'))
     const vMeta = varying(attribute('aMeta', 'vec4'))
+    const vStyle = varying(attribute('aStyle', 'float'))
     const vUnitDir = varying(attribute('aUnitDir', 'vec3'))
     const vLocalXZ = varying(attribute('aLocalXZ', 'vec2'))
+
+    const atlasAlbedo = this._facadeAtlas.albedoMap
+    const atlasNormal = this._facadeAtlas.normalMap
+    const atlasOrm = this._facadeAtlas.ormMap
+    const atlasEmissive = this._facadeAtlas.emissiveMap
+
+    // Resolve exact atlas UV (4x2 grid of 512x512 tiles, 0.8% bleed-safe margin per cell!)
+    const computeAtlasUV = Fn(() => {
+      const hM = vMeta.x
+      const yLocal = vMeta.y
+      const surf = vMeta.z
+      const isRoof = surf.greaterThan(0.65)
+      const isStorefront = surf.lessThan(0.15).and(yLocal.greaterThanEqual(0.0)).and(yLocal.lessThan(5.2)).and(hM.greaterThan(7.5))
+
+      const tileIdx = isRoof
+        .select(vStyle, isStorefront.select(float(5.0), clamp(vStyle, 0.0, 4.0)))
+        .toVar()
+
+      const rawU = isRoof
+        .select(fract(vLocalXZ.x.div(18.0)), isStorefront.select(fract(vLocalXZ.x.div(14.0)), fract(vLocalXZ.x.div(13.6))))
+      const rawV = isRoof
+        .select(fract(vLocalXZ.y.div(18.0)), isStorefront.select(clamp(yLocal.div(5.2), 0.0, 1.0), fract(max(float(0.0), yLocal.sub(5.2)).div(14.4))))
+
+      // Inset 0.8% inside each 512x512 atlas cell so mipmaps/bilinear never bleed across neighbors!
+      const uSafe = rawU.mul(0.984).add(0.008)
+      const vSafe = rawV.mul(0.984).add(0.008)
+
+      const col = mod(floor(tileIdx.add(0.5)), 4.0)
+      const row = floor(floor(tileIdx.add(0.5)).div(4.0))
+      const atlasU = col.add(uSafe).mul(0.25)
+      const atlasV = float(1.0).sub(row).mul(0.5).add(vSafe.mul(0.5))
+      return vec2(atlasU, atlasV)
+    })
 
     // Transform planet radial up `vUnitDir` (ECEF) into Scene/World space
     const getSceneUpDir = Fn(() => {
@@ -334,59 +374,65 @@ export class RealCitySystem extends Subsystem {
       return clamp(dot(nWall, localNorth).mul(hemiSign), -1.0, 1.0)
     })
 
-    // Per-pane "Crown Glass" spherical normal bowing & subtle mounting tilt (< 820 m)
+    // Tangent-space baked PBR facade & roof normal map + per-pane Crown-Glass bowing (< 1,100 m)
     mat.normalNode = Fn(() => {
       const baseLocalN = normalize(normalLocal)
       const nOut = baseLocalN.toVar()
       const dist = cameraPosition.sub(positionWorld).length()
 
-      If(dist.lessThan(850.0).and(vMeta.z.lessThan(0.2)), () => {
-        const hM = vMeta.x
-        const yLocal = vMeta.y
-        const nonMainWall = smoothstep(0.15, 0.3, vMeta.z)
-        const seed = vMeta.w
-        const tallT = smoothstep(38.0, 105.0, hM)
+      If(dist.lessThan(1100.0), () => {
+        const atlasUV = computeAtlasUV()
+        const nTex = texture(atlasNormal, atlasUV).rgb.mul(2.0).sub(1.0)
+        const nFade = float(1.0).sub(smoothstep(550.0, 1080.0, dist))
 
-        const bayWidth = mix(float(3.4), float(3.1), tallT)
-        const floorIdx = floor(yLocal.div(3.6))
-        const colIdx = floor(vLocalXZ.x.div(bayWidth))
-        const winU = fract(vLocalXZ.x.div(bayWidth))
-        const winV = fract(yLocal.div(3.6))
+        // Orthonormal wall/roof tangent basis in scene space
+        const uDir = getSceneUpDir()
+        const rawT = cross(uDir, baseLocalN)
+        const tLen = length(rawT)
+        const fallbackAxis = abs(baseLocalN.y).lessThan(0.9).select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0))
+        const T = tLen.greaterThan(0.01).select(rawT.div(max(float(1e-4), tLen)), normalize(cross(fallbackAxis, baseLocalN)))
+        const B = normalize(cross(baseLocalN, T))
 
-        const padU = mix(float(0.18), float(0.1), tallT)
-        const padVBot = mix(float(0.24), float(0.14), tallT)
-        const padVTop = mix(float(0.84), float(0.9), tallT)
-
-        const paneU = clamp(
-          winU.sub(padU).div(max(float(0.05), float(1.0).sub(padU.mul(2.0)))),
-          0.0,
-          1.0,
+        const bumpScale = float(0.85).mul(nFade)
+        const mappedN = normalize(
+          baseLocalN
+            .add(T.mul(nTex.x.mul(bumpScale)))
+            .add(B.mul(nTex.y.mul(bumpScale))),
         )
-        const paneV = clamp(
-          winV.sub(padVBot).div(max(float(0.05), padVTop.sub(padVBot))),
-          0.0,
-          1.0,
-        )
-        const rawPane = smoothstep(padU, padU.add(0.06), winU)
-          .mul(smoothstep(float(1.0).sub(padU), float(1.0).sub(padU).sub(0.06), winU))
-          .mul(smoothstep(padVBot, padVBot.add(0.07), winV))
-          .mul(smoothstep(padVTop, padVTop.sub(0.07), winV))
+        nOut.assign(mappedN)
 
-        nOut.assign(
-          evalCrownGlassNormalTSL({
-            nWall: baseLocalN,
-            uDir: getSceneUpDir(),
-            paneU,
-            paneV,
-            floorIdx,
-            colIdx,
-            seed,
-            inPane: rawPane,
-            isRoof: nonMainWall,
-            tallT,
-            camDistM: dist,
-          }),
-        )
+        If(dist.lessThan(650.0).and(vMeta.z.lessThan(0.15)).and(vMeta.y.greaterThan(5.2)), () => {
+          const hM = vMeta.x
+          const yLocal = vMeta.y
+          const seed = vMeta.w
+          const tallT = smoothstep(38.0, 105.0, hM)
+          const bayWidth = float(3.4)
+          const floorIdx = floor(yLocal.div(3.6))
+          const colIdx = floor(vLocalXZ.x.div(bayWidth))
+          const winU = fract(vLocalXZ.x.div(bayWidth))
+          const winV = fract(yLocal.div(3.6))
+          const paneU = clamp(winU.sub(0.12).div(0.76), 0.0, 1.0)
+          const paneV = clamp(winV.sub(0.18).div(0.68), 0.0, 1.0)
+          const rawPane = smoothstep(0.12, 0.18, winU)
+            .mul(smoothstep(0.88, 0.82, winU))
+            .mul(smoothstep(0.18, 0.24, winV))
+            .mul(smoothstep(0.86, 0.8, winV))
+          nOut.assign(
+            evalCrownGlassNormalTSL({
+              nWall: nOut,
+              uDir,
+              paneU,
+              paneV,
+              floorIdx,
+              colIdx,
+              seed,
+              inPane: rawPane,
+              isRoof: float(0.0),
+              tallT,
+              camDistM: dist,
+            }),
+          )
+        })
       })
 
       return transformNormalToView(nOut)
@@ -405,53 +451,34 @@ export class RealCitySystem extends Subsystem {
 
       const viewToCam = cameraPosition.sub(positionWorld)
       const dist = viewToCam.length()
-      const detailFade = float(1.0).sub(smoothstep(800.0, 3600.0, dist))
+      const atlasUV = computeAtlasUV()
 
-      // Ground-contact ambient occlusion so buildings anchor cleanly onto streets
-      const baseAO = mix(float(0.5), float(1.0), smoothstep(0.0, 20.0, yLocal))
+      // Sample real baked 2048x1024 PBR Architectural Facade & Roof Atlas!
+      const texCol = texture(atlasAlbedo, atlasUV).rgb
+      const orm = texture(atlasOrm, atlasUV).rgb
+      const atlasAO = orm.r
+      const atlasGlass = smoothstep(0.35, 0.65, orm.b).mul(float(1.0).sub(smoothstep(0.28, 0.55, orm.g)))
 
-      // Architectural window grid & dark mullions (uniform metric spacing along wall perimeter)
-      const bayWidth = mix(float(3.4), float(3.1), tallT)
-      const floorHeight = float(3.6)
-      const floorIdx = floor(yLocal.div(floorHeight))
-      const colIdx = floor(vLocalXZ.x.div(bayWidth))
-      const winU = fract(vLocalXZ.x.div(bayWidth))
-      const winV = fract(yLocal.div(floorHeight))
+      // Subtle OSM building color tinting without washing out crisp brick/stone/curtain-wall texture detail
+      const tintStrength = mix(float(0.32), float(0.22), atlasGlass)
+      const osmTint = mix(vec3(1.0, 1.0, 1.0), clamp(vColor.mul(1.55), 0.38, 1.25), tintStrength)
+      const baseAO = mix(float(0.62), float(1.0), smoothstep(0.0, 16.0, yLocal))
 
-      const padU = mix(float(0.18), float(0.1), tallT)
-      const padVBot = mix(float(0.24), float(0.14), tallT)
-      const padVTop = mix(float(0.84), float(0.9), tallT)
+      const wallCol = texCol.mul(osmTint).mul(mix(float(0.55), float(1.0), atlasAO)).toVar()
 
-      const rawPane = smoothstep(padU, padU.add(0.06), winU)
-        .mul(smoothstep(float(1.0).sub(padU), float(1.0).sub(padU).sub(0.06), winU))
-        .mul(smoothstep(padVBot, padVBot.add(0.07), winV))
-        .mul(smoothstep(padVTop, padVTop.sub(0.07), winV))
-      const paneMask = mix(mix(float(0.32), float(0.68), tallT), rawPane, detailFade)
-
-      // Dark mullion frames & subtle floor spandrel bands
-      const mullionFrame = smoothstep(0.06, 0.14, winU).mul(smoothstep(0.94, 0.86, winU))
-      const spandrel = smoothstep(0.12, 0.24, winV)
-      const frameCol = vColor.mul(mix(float(0.42), float(0.76), mullionFrame.mul(spandrel))).toVar()
-
-      // Sky-Fresnel glass reflection (uses Crown-Glass bowed normalWorld for per-pane glints!)
+      // Subtle sky Fresnel polish on glass panes (complementing real PMREM scene.environment IBL!)
       const viewDir = viewToCam.div(max(float(1e-4), dist))
       const nW = normalize(normalWorld)
       const ndv = clamp(dot(nW, viewDir), 0.0, 1.0)
-      const fresnel = pow(float(1.0).sub(ndv), 3.5)
-
+      const fresnel = pow(float(1.0).sub(ndv), 3.2)
       const ndl = dot(normalize(vUnitDir), normalize(this._uSunDirECEF))
       const dayMask = smoothstep(-0.1, 0.25, ndl)
       const sunsetMask = pow(clamp(float(1.0).sub(abs(ndl.sub(0.04)).div(0.22)), 0.0, 1.0), 2.0)
-
-      const skyDay = mix(vec3(0.38, 0.62, 0.9), vec3(0.95, 0.62, 0.36), sunsetMask.mul(0.6))
+      const skyDay = mix(vec3(0.42, 0.68, 0.96), vec3(0.98, 0.64, 0.36), sunsetMask.mul(0.62))
       const skyRefl = mix(vec3(0.04, 0.07, 0.14), skyDay, dayMask)
 
-      const glassBase = vColor.mul(mix(float(0.52), float(0.82), tallT))
-      const reflStrength = mix(float(0.32), float(1.15), tallT)
-      const paneCol = glassBase.add(skyRefl.mul(fresnel).mul(reflStrength)).toVar()
-
-      // Close-range (< 1,200 m) masonry courses/runoff/patina + daytime 3D parallax interior rooms
-      If(dist.lessThan(CITY_FACADE_CONSTANTS.MAX_DETAIL_DIST_M).and(surf.lessThan(0.3)), () => {
+      // Close-range (< 1,100 m) weathering + 3D parallax interior rooms inside glass panes
+      If(dist.lessThan(CITY_FACADE_CONSTANTS.MAX_DETAIL_DIST_M).and(surf.lessThan(0.2)), () => {
         const nWallGeo = normalize(normalWorldGeometry)
         const uDirScene = getSceneUpDir()
         const shadedAspect = getPolewardShadedAspect(uDirScene, nWallGeo)
@@ -466,22 +493,16 @@ export class RealCitySystem extends Subsystem {
           camDistM: dist,
           isRoof: nonMainWall,
         })
-        frameCol.assign(frameCol.mul(weather.tint))
+        wallCol.assign(wallCol.mul(mix(weather.tint, vec3(1.0, 1.0, 1.0), atlasGlass.mul(0.85))))
 
-        If(rawPane.greaterThan(0.01).and(dist.lessThan(1120.0)), () => {
-          const paneU = clamp(
-            winU.sub(padU).div(max(float(0.05), float(1.0).sub(padU.mul(2.0)))),
-            0.0,
-            1.0,
-          )
-          const paneV = clamp(
-            winV.sub(padVBot).div(max(float(0.05), padVTop.sub(padVBot))),
-            0.0,
-            1.0,
-          )
-          const winHash = fract(
-            sin(floorIdx.mul(17.3).add(colIdx.mul(31.7)).add(seed.mul(91.1))).mul(43758.5453),
-          )
+        If(atlasGlass.greaterThan(0.25).and(dist.lessThan(900.0)).and(yLocal.greaterThan(5.2)), () => {
+          const floorIdx = floor(yLocal.div(3.6))
+          const colIdx = floor(vLocalXZ.x.div(3.4))
+          const winU = fract(vLocalXZ.x.div(3.4))
+          const winV = fract(yLocal.div(3.6))
+          const paneU = clamp(winU.sub(0.12).div(0.76), 0.0, 1.0)
+          const paneV = clamp(winV.sub(0.18).div(0.68), 0.0, 1.0)
+          const winHash = fract(sin(floorIdx.mul(17.3).add(colIdx.mul(31.7)).add(seed.mul(91.1))).mul(43758.5453))
           const room = evalInteriorRoomTSL({
             paneU,
             paneV,
@@ -490,94 +511,62 @@ export class RealCitySystem extends Subsystem {
             viewRay: viewDir.negate(),
             tallT,
             roomHash: winHash,
-            inPane: rawPane,
+            inPane: atlasGlass,
             isRoof: nonMainWall,
             camDistM: dist,
           })
-
-          // Behind semi-reflective exterior glazing, reveal 3D parallax ceiling/walls/floor
-          const interiorThroughGlass = room.dayColor
-            .mul(float(1.0).sub(clamp(fresnel.mul(0.82), 0.0, 0.82)))
-            .add(glassBase.mul(0.58))
-            .add(skyRefl.mul(fresnel).mul(reflStrength))
-          paneCol.assign(mix(paneCol, interiorThroughGlass, room.lodFade))
+          const interiorBlend = room.dayColor
+            .mul(float(1.0).sub(clamp(fresnel.mul(0.85), 0.0, 0.85)))
+            .add(wallCol.mul(0.45))
+          wallCol.assign(mix(wallCol, interiorBlend, room.lodFade.mul(atlasGlass).mul(0.55)))
         })
       })
 
-      const mainFacade = mix(frameCol, paneCol, paneMask).mul(baseAO)
+      // Add subtle parapet cornice band along top 1.1m of every building wall
+      const topDist = max(float(0.0), hM.sub(yLocal))
+      const parapetBand = smoothstep(1.35, 0.7, topDist).mul(float(1.0).sub(nonMainWall))
+      const mainFacade = mix(wallCol.add(skyRefl.mul(fresnel).mul(atlasGlass).mul(0.55)), vColor.mul(0.68).add(vec3(0.12, 0.12, 0.12)), parapetBand.mul(0.55)).mul(baseAO)
 
-      // Rooftop mechanical crown walls: darker louvered aluminum/concrete screen
-      const louver = smoothstep(0.25, 0.55, fract(yLocal.mul(1.6)))
-      const crownCol = vColor.mul(0.46).mul(mix(float(0.75), float(1.08), louver))
+      // Rooftop mechanical crown & HVAC equipment boxes: crisp louvered aluminum/steel
+      const louver = smoothstep(0.22, 0.55, fract(yLocal.mul(2.1)))
+      const crownCol = mix(vec3(0.32, 0.35, 0.39), vColor.mul(0.52), float(0.4)).mul(mix(float(0.78), float(1.08), louver))
 
-      // Gravel / concrete / slate architectural roof
-      const roofPattern = fract(sin(floor(vLocalXZ.x.div(6.0)).mul(19.1).add(floor(vLocalXZ.y.div(6.0)).mul(37.7))).mul(43758.5453))
-      const roofSlate = mix(vec3(0.18, 0.2, 0.24), vec3(0.34, 0.33, 0.32), seed)
-      const roofCol = mix(roofSlate, vColor.mul(0.42), float(0.22)).mul(mix(float(0.88), float(1.06), roofPattern))
+      // Roofs directly use Tiles 6 & 7 from our baked PBR Atlas (tar-and-gravel / standing-seam zinc-slate!)
+      const isPitched = smoothstep(6.5, 6.8, vStyle)
+      const pitchedTint = mix(vec3(0.72, 0.76, 0.82), vec3(0.88, 0.56, 0.44), smoothstep(0.55, 0.85, seed))
+      const roofCol = texCol.mul(mix(vec3(0.95, 0.95, 0.96), pitchedTint, isPitched)).mul(mix(float(0.65), float(1.0), atlasAO))
 
       const wallOrCrown = mix(mainFacade, crownCol, isCrown)
       return mix(wallOrCrown, roofCol, isRoof)
     })()
 
     mat.roughnessNode = Fn(() => {
-      const hM = vMeta.x
-      const yLocal = vMeta.y
       const surf = vMeta.z
-      const seed = vMeta.w
       const isRoof = smoothstep(0.65, 0.9, surf)
       const isCrown = smoothstep(0.15, 0.3, surf).mul(float(1.0).sub(isRoof))
-      const nonMainWall = smoothstep(0.15, 0.3, surf)
-      const tallT = smoothstep(38.0, 105.0, hM)
-
-      const bayWidth = mix(float(3.4), float(3.1), tallT)
-      const winU = fract(vLocalXZ.x.div(bayWidth))
-      const winV = fract(yLocal.div(3.6))
-      const paneMask = smoothstep(0.12, 0.2, winU)
-        .mul(smoothstep(0.88, 0.8, winU))
-        .mul(smoothstep(0.18, 0.26, winV))
-        .mul(smoothstep(0.88, 0.8, winV))
-
-      const masonryRough = mix(float(0.82), float(0.44), tallT).toVar()
-      const dist = cameraPosition.sub(positionWorld).length()
-      If(dist.lessThan(CITY_FACADE_CONSTANTS.MAX_DETAIL_DIST_M).and(surf.lessThan(0.3)), () => {
-        const nWallGeo = normalize(normalWorldGeometry)
-        const uDirScene = getSceneUpDir()
-        const shadedAspect = getPolewardShadedAspect(uDirScene, nWallGeo)
-        const weather = evalMasonryWeatheringTSL({
-          hM,
-          yLocal,
-          colCoord: vLocalXZ.x,
-          tallT,
-          seed,
-          shadedAspect,
-          camDistM: dist,
-          isRoof: nonMainWall,
-        })
-        masonryRough.assign(clamp(masonryRough.add(weather.roughnessDelta), 0.14, 0.96))
-      })
-
-      const glassRough = mix(float(0.34), float(0.14), tallT)
-      const wallRough = mix(masonryRough, glassRough, paneMask)
-      return mix(mix(wallRough, float(0.68), isCrown), float(0.88), isRoof)
+      const atlasUV = computeAtlasUV()
+      const orm = texture(atlasOrm, atlasUV).rgb
+      const texRough = clamp(orm.g, 0.08, 0.96)
+      return mix(mix(texRough, float(0.56), isCrown), clamp(texRough, 0.38, 0.94), isRoof)
     })()
 
     mat.metalnessNode = Fn(() => {
-      const hM = vMeta.x
       const surf = vMeta.z
       const isRoof = smoothstep(0.65, 0.9, surf)
       const isCrown = smoothstep(0.15, 0.3, surf).mul(float(1.0).sub(isRoof))
-      const tallT = smoothstep(38.0, 105.0, hM)
-      const wallMetal = mix(float(0.08), float(0.58), tallT)
-      return mix(mix(wallMetal, float(0.32), isCrown), float(0.08), isRoof)
+      const atlasUV = computeAtlasUV()
+      const orm = texture(atlasOrm, atlasUV).rgb
+      const texMetal = clamp(orm.b, 0.02, 0.88)
+      return mix(mix(texMetal, float(0.38), isCrown), clamp(texMetal, 0.04, 0.55), isRoof)
     })()
 
-    // Glowing 3D parallax interior office/apartment rooms at dusk & night (+ subtle daytime ceiling strips)
+    // Glowing PBR Atlas interiors + bright warm ground-floor retail storefronts + dusk/night city glow!
     mat.emissiveNode = Fn(() => {
       const uDir = normalize(vUnitDir)
       const sunDir = normalize(this._uSunDirECEF)
       const ndl = dot(uDir, sunDir)
-      const nightMask = smoothstep(0.14, -0.08, ndl)
-      const dayLitMask = smoothstep(-0.08, 0.25, ndl)
+      const nightMask = smoothstep(0.16, -0.06, ndl)
+      const duskMask = smoothstep(0.24, -0.02, ndl)
 
       const hM = vMeta.x
       const yLocal = vMeta.y
@@ -587,88 +576,23 @@ export class RealCitySystem extends Subsystem {
       const mainWallMask = float(1.0).sub(nonMainWall)
       const tallT = smoothstep(38.0, 105.0, hM)
 
-      const bayWidth = mix(float(3.4), float(3.1), tallT)
+      const atlasUV = computeAtlasUV()
+      const emitSample = texture(atlasEmissive, atlasUV).rgb
+
       const floorIdx = floor(yLocal.div(3.6))
-      const colIdx = floor(vLocalXZ.x.div(bayWidth))
-      const winU = fract(vLocalXZ.x.div(bayWidth))
-      const winV = fract(yLocal.div(3.6))
-
-      const inPane = smoothstep(0.16, 0.24, winU)
-        .mul(smoothstep(0.84, 0.76, winU))
-        .mul(smoothstep(0.24, 0.33, winV))
-        .mul(smoothstep(0.84, 0.74, winV))
-
-      // Combine per-window & per-floor coherence so skyscrapers show authentic lit office suites
+      const colIdx = floor(vLocalXZ.x.div(3.4))
       const winHash = fract(sin(floorIdx.mul(17.3).add(colIdx.mul(31.7)).add(seed.mul(91.1))).mul(43758.5453))
       const floorHash = fract(sin(floorIdx.mul(23.7).add(seed.mul(57.3))).mul(43758.5453))
       const combined = mix(winHash, floorHash, tallT.mul(0.45))
-      const isLit = smoothstep(0.44, 0.58, combined)
+      const isLit = smoothstep(0.38, 0.56, combined)
 
-      const warmApt = vec3(1.0, 0.76, 0.38)
-      const coolOffice = vec3(0.76, 0.89, 1.0)
-      const winCol = mix(warmApt, coolOffice, clamp(fract(winHash.mul(7.3)).mul(0.65).add(tallT.mul(0.35)), 0.0, 1.0))
+      // Ground-floor storefronts glow warmly even at dusk & late afternoon!
+      const isStorefront = mainWallMask.mul(smoothstep(5.5, 4.7, yLocal)).mul(smoothstep(6.5, 8.5, hM))
+      const storeGlow = emitSample.mul(isStorefront).mul(mix(float(0.18), float(2.1), duskMask))
+      const upperGlow = emitSample.mul(float(1.0).sub(isStorefront)).mul(isLit).mul(mainWallMask).mul(nightMask).mul(1.85)
 
-      // Subtle daytime skylight bounce so shadowed downtown canyons aren't crushed black
-      const dayFill = vec3(0.045, 0.058, 0.075).mul(smoothstep(-0.1, 0.25, ndl))
-      const windowEmit = winCol.mul(inPane).mul(isLit).mul(mainWallMask).mul(nightMask).mul(1.75).toVar()
-
-      const viewVec = positionWorld.sub(cameraPosition)
-      const dist = viewVec.length()
-
-      If(
-        dist.lessThan(1120.0).and(surf.lessThan(0.3)).and(inPane.greaterThan(0.01)),
-        () => {
-          const padU = mix(float(0.18), float(0.1), tallT)
-          const padVBot = mix(float(0.24), float(0.14), tallT)
-          const padVTop = mix(float(0.84), float(0.9), tallT)
-          const paneU = clamp(
-            winU.sub(padU).div(max(float(0.05), float(1.0).sub(padU.mul(2.0)))),
-            0.0,
-            1.0,
-          )
-          const paneV = clamp(
-            winV.sub(padVBot).div(max(float(0.05), padVTop.sub(padVBot))),
-            0.0,
-            1.0,
-          )
-
-          const nWallGeo = normalize(normalWorldGeometry)
-          const uDirScene = getSceneUpDir()
-          const viewRay = viewVec.div(max(float(1e-4), dist))
-          const room = evalInteriorRoomTSL({
-            paneU,
-            paneV,
-            uDir: uDirScene,
-            nWall: nWallGeo,
-            viewRay,
-            tallT,
-            roomHash: winHash,
-            inPane,
-            isRoof: nonMainWall,
-            camDistM: dist,
-          })
-
-          const litRoomCol = mix(room.nightColor, room.nightColor.mul(winCol).mul(1.25), 0.32)
-          const room3DNight = litRoomCol
-            .mul(isLit)
-            .mul(1.95)
-            .add(room.dayColor.mul(float(1.0).sub(isLit)).mul(0.16))
-            .mul(inPane)
-            .mul(mainWallMask)
-            .mul(nightMask)
-
-          const room3DDay = room.nightColor
-            .mul(isLit)
-            .mul(inPane)
-            .mul(mainWallMask)
-            .mul(dayLitMask)
-            .mul(0.2)
-
-          windowEmit.assign(mix(windowEmit, room3DNight, room.lodFade).add(room3DDay.mul(room.lodFade)))
-        },
-      )
-
-      return dayFill.add(windowEmit)
+      const dayFill = vec3(0.035, 0.045, 0.06).mul(smoothstep(-0.1, 0.25, ndl))
+      return dayFill.add(storeGlow).add(upperGlow)
     })()
 
     return mat
@@ -1214,6 +1138,7 @@ export class RealCitySystem extends Subsystem {
     const nrm = []
     const col = []
     const meta = []
+    const styleArr = []
     const unitDirs = []
     const localXZ = []
     const indices = []
@@ -1221,15 +1146,38 @@ export class RealCitySystem extends Subsystem {
     let vertCount = 0
     let buildingCount = 0
 
-    const pushVert = (px, py, pz, nx, ny, nz, cr, cg, cb, hM, yLocal, surf, seed, ux, uy, uz, lx, lz) => {
+    const pushVert = (px, py, pz, nx, ny, nz, cr, cg, cb, hM, yLocal, surf, seed, styleIdx, ux, uy, uz, lx, lz) => {
       const id = vertCount++
       pos.push(px, py, pz)
       nrm.push(nx, ny, nz)
       col.push(cr, cg, cb)
       meta.push(hM, yLocal, surf, seed)
+      styleArr.push(styleIdx)
       unitDirs.push(ux, uy, uz)
       localXZ.push(lx, lz)
       return id
+    }
+
+    const pickStyleIdx = (h, s, latDeg, lonDeg) => {
+      const isEurope = lonDeg > -12 && lonDeg < 34 && latDeg > 35 && latDeg < 62
+      if (h > 62) {
+        if (s < 0.45) return 0 // Modern Blue-Silver Glass Curtain-Wall
+        if (s < 0.75) return 1 // Dark Bronze / Obsidian Steel
+        return 2 // Art-Deco Carved Limestone
+      }
+      if (h > 20) {
+        if (isEurope) {
+          if (s < 0.56) return 4 // European Haussmann Stone
+          if (s < 0.8) return 3 // Brick / Brownstone
+          return 2 // Limestone
+        }
+        if (s < 0.34) return 3 // Brick / Brownstone
+        if (s < 0.58) return 2 // Art-Deco Limestone
+        if (s < 0.8) return 0 // Glass Curtain-Wall
+        return 1 // Dark Steel
+      }
+      if (isEurope) return s < 0.62 ? 4 : 3
+      return s < 0.65 ? 3 : 4
     }
 
     const ecefToScene = (p) => [
@@ -1284,6 +1232,9 @@ export class RealCitySystem extends Subsystem {
       const yLocalTop = height
       const seed = hashSeed(tx * 13.7 + cu * 100, ty * 29.3 + cv * 100)
       const [cr, cg, cb] = pickBuildingColor(props, height, seed)
+      const wallStyle = pickStyleIdx(height, seed, bLL.latDeg, bLL.lonDeg)
+      const usePitchedRoof = height <= 17 && seed < 0.68 && polygons.length === 1 && polygons[0].length === 1
+      const roofStyle = usePitchedRoof ? 7 : 6
 
       const cE = latLonAltToECEF(bLL.latDeg, bLL.lonDeg, roofBase)
       const cLen = Math.hypot(cE.x, cE.y, cE.z) || R_EARTH
@@ -1360,27 +1311,97 @@ export class RealCitySystem extends Subsystem {
             const u1 = perimM + edgeLen
             perimM = u1
 
-            const v0 = pushVert(b0[0], b0[1], b0[2], nx, ny, nz, cr, cg, cb, height, yLocalBot, 0, seed, ux, uy, uz, u0, yLocalBot)
-            const v1 = pushVert(b1[0], b1[1], b1[2], nx, ny, nz, cr, cg, cb, height, yLocalBot, 0, seed, ux, uy, uz, u1, yLocalBot)
-            const v2 = pushVert(t1[0], t1[1], t1[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0, seed, ux, uy, uz, u1, yLocalTop)
-            const v3 = pushVert(t0[0], t0[1], t0[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0, seed, ux, uy, uz, u0, yLocalTop)
+            const v0 = pushVert(b0[0], b0[1], b0[2], nx, ny, nz, cr, cg, cb, height, yLocalBot, 0, seed, wallStyle, ux, uy, uz, u0, yLocalBot)
+            const v1 = pushVert(b1[0], b1[1], b1[2], nx, ny, nz, cr, cg, cb, height, yLocalBot, 0, seed, wallStyle, ux, uy, uz, u1, yLocalBot)
+            const v2 = pushVert(t1[0], t1[1], t1[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0, seed, wallStyle, ux, uy, uz, u1, yLocalTop)
+            const v3 = pushVert(t0[0], t0[1], t0[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0, seed, wallStyle, ux, uy, uz, u0, yLocalTop)
             indices.push(v0, v2, v1, v0, v3, v2)
           }
         }
 
-        // Triangulate main roof via Three.js Earcut
-        if (roofPts.length >= 3 && vertCount + roofPts.length <= MAX_VERTS_PER_MESH) {
+        // Roof: pitched/hip standing-seam roof on low-rise houses, or Earcut flat roof + HVAC units on commercial!
+        let roofDone = false
+        if (usePitchedRoof && pi === 0 && roofPts.length >= 4 && roofPts.length <= 10 && vertCount + roofPts.length * 3 <= MAX_VERTS_PER_MESH) {
+          const peakH = 2.2 + seed * 2.4
+          const peakPt = ecefToScene(latLonAltToECEF(bLL.latDeg, bLL.lonDeg, topElev + peakH))
+          const pCount = roofPts.length
+          for (let k = 0; k < pCount; k++) {
+            const kn = (k + 1) % pCount
+            const r0 = roofPts[k]
+            const r1 = roofPts[kn]
+            const e1x = r1[0] - r0[0], e1y = r1[1] - r0[1], e1z = r1[2] - r0[2]
+            const e2x = peakPt[0] - r0[0], e2y = peakPt[1] - r0[1], e2z = peakPt[2] - r0[2]
+            let fnx = e2y * e1z - e2z * e1y
+            let fny = e2z * e1x - e2x * e1z
+            let fnz = e2x * e1y - e2y * e1x
+            const fLen = Math.hypot(fnx, fny, fnz) || 1
+            fnx /= fLen; fny /= fLen; fnz /= fLen
+            if (fnx * upX + fny * upY + fnz * upZ < 0) {
+              fnx = -fnx; fny = -fny; fnz = -fnz
+            }
+            const a = pushVert(r0[0], r0[1], r0[2], fnx, fny, fnz, cr, cg, cb, height, yLocalTop, 1, seed, 7, ux, uy, uz, r0[3], r0[4])
+            const b = pushVert(r1[0], r1[1], r1[2], fnx, fny, fnz, cr, cg, cb, height, yLocalTop, 1, seed, 7, ux, uy, uz, r1[3], r1[4])
+            const c = pushVert(peakPt[0], peakPt[1], peakPt[2], fnx, fny, fnz, cr, cg, cb, height, yLocalTop + peakH, 1, seed, 7, ux, uy, uz, (r0[3] + r1[3]) * 0.5, (r0[4] + r1[4]) * 0.5 + peakH)
+            indices.push(a, c, b)
+          }
+          roofDone = true
+        }
+
+        if (!roofDone && roofPts.length >= 3 && vertCount + roofPts.length <= MAX_VERTS_PER_MESH) {
           const tris = Earcut.triangulate(flat2D, holeIndices, 2)
           if (tris.length >= 3) {
             const baseIdx = vertCount
             for (let k = 0; k < roofPts.length; k++) {
               const rp = roofPts[k]
-              pushVert(rp[0], rp[1], rp[2], upX, upY, upZ, cr, cg, cb, height, yLocalTop, 1, seed, ux, uy, uz, rp[3], rp[4])
+              pushVert(rp[0], rp[1], rp[2], upX, upY, upZ, cr, cg, cb, height, yLocalTop, 1, seed, roofStyle, ux, uy, uz, rp[3], rp[4])
             }
             for (let ti = 0; ti < tris.length; ti += 3) {
               indices.push(baseIdx + tris[ti], baseIdx + tris[ti + 2], baseIdx + tris[ti + 1])
             }
           }
+        }
+
+        // Rooftop HVAC / chiller mechanical box on medium buildings (16m..40m) so rooftops never look bare!
+        if (pi === 0 && !usePitchedRoof && height > 16 && height <= 40 && vertCount + 24 <= MAX_VERTS_PER_MESH) {
+          const { rvx, rvy, rvz, fvx, fvy, fvz } = buildRightHandedFrame(upX, upY, upZ)
+          const rCenter = ecefToScene(latLonAltToECEF(bLL.latDeg, bLL.lonDeg, topElev - 0.1))
+          const hw = 2.2 + seed * 1.8
+          const hd = 1.8 + (1 - seed) * 1.6
+          const hh = 1.8 + seed * 1.5
+          const corners = [
+            [-hw, -hd],
+            [hw, -hd],
+            [hw, hd],
+            [-hw, hd],
+          ]
+          const hb = corners.map(([lx, lz]) => [
+            rCenter[0] + rvx * lx + fvx * lz,
+            rCenter[1] + rvy * lx + fvy * lz,
+            rCenter[2] + rvz * lx + fvz * lz,
+          ])
+          const ht = corners.map(([lx, lz]) => [
+            rCenter[0] + rvx * lx + fvx * lz + upX * hh,
+            rCenter[1] + rvy * lx + fvy * lz + upY * hh,
+            rCenter[2] + rvz * lx + fvz * lz + upZ * hh,
+          ])
+          for (let k = 0; k < 4; k++) {
+            const kn = (k + 1) % 4
+            const b0 = hb[k], b1 = hb[kn], t0 = ht[k], t1 = ht[kn]
+            const ex = b1[0] - b0[0], ey = b1[1] - b0[1], ez = b1[2] - b0[2]
+            let nx = upY * ez - upZ * ey, ny = upZ * ex - upX * ez, nz = upX * ey - upY * ex
+            const nL = Math.hypot(nx, ny, nz) || 1
+            nx /= nL; ny /= nL; nz /= nL
+            const v0 = pushVert(b0[0], b0[1], b0[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0.35, seed, 6, ux, uy, uz, 0, yLocalTop)
+            const v1 = pushVert(b1[0], b1[1], b1[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0.35, seed, 6, ux, uy, uz, hw * 2, yLocalTop)
+            const v2 = pushVert(t1[0], t1[1], t1[2], nx, ny, nz, cr, cg, cb, height, yLocalTop + hh, 0.35, seed, 6, ux, uy, uz, hw * 2, yLocalTop + hh)
+            const v3 = pushVert(t0[0], t0[1], t0[2], nx, ny, nz, cr, cg, cb, height, yLocalTop + hh, 0.35, seed, 6, ux, uy, uz, 0, yLocalTop + hh)
+            indices.push(v0, v2, v1, v0, v3, v2)
+          }
+          const rt0 = pushVert(ht[0][0], ht[0][1], ht[0][2], upX, upY, upZ, cr, cg, cb, height, yLocalTop + hh, 1, seed, 6, ux, uy, uz, 0, 0)
+          const rt1 = pushVert(ht[1][0], ht[1][1], ht[1][2], upX, upY, upZ, cr, cg, cb, height, yLocalTop + hh, 1, seed, 6, ux, uy, uz, hw * 2, 0)
+          const rt2 = pushVert(ht[2][0], ht[2][1], ht[2][2], upX, upY, upZ, cr, cg, cb, height, yLocalTop + hh, 1, seed, 6, ux, uy, uz, hw * 2, hd * 2)
+          const rt3 = pushVert(ht[3][0], ht[3][1], ht[3][2], upX, upY, upZ, cr, cg, cb, height, yLocalTop + hh, 1, seed, 6, ux, uy, uz, 0, hd * 2)
+          indices.push(rt0, rt2, rt1, rt0, rt3, rt2)
         }
 
         // Stepped rooftop mechanical penthouse / crown block on towers > 40 m (inset 20%, +4..12 m tall)
@@ -1453,10 +1474,10 @@ export class RealCitySystem extends Subsystem {
               const u1 = cPerim + edgeLen
               cPerim = u1
 
-              const v0 = pushVert(b0[0], b0[1], b0[2], nx, ny, nz, cr, cg, cb, height, baseWallH, 0.35, seed, ux, uy, uz, u0, baseWallH)
-              const v1 = pushVert(b1[0], b1[1], b1[2], nx, ny, nz, cr, cg, cb, height, baseWallH, 0.35, seed, ux, uy, uz, u1, baseWallH)
-              const v2 = pushVert(t1[0], t1[1], t1[2], nx, ny, nz, cr, cg, cb, height, baseWallH + crownH, 0.35, seed, ux, uy, uz, u1, baseWallH + crownH)
-              const v3 = pushVert(t0[0], t0[1], t0[2], nx, ny, nz, cr, cg, cb, height, baseWallH + crownH, 0.35, seed, ux, uy, uz, u0, baseWallH + crownH)
+              const v0 = pushVert(b0[0], b0[1], b0[2], nx, ny, nz, cr, cg, cb, height, baseWallH, 0.35, seed, wallStyle, ux, uy, uz, u0, baseWallH)
+              const v1 = pushVert(b1[0], b1[1], b1[2], nx, ny, nz, cr, cg, cb, height, baseWallH, 0.35, seed, wallStyle, ux, uy, uz, u1, baseWallH)
+              const v2 = pushVert(t1[0], t1[1], t1[2], nx, ny, nz, cr, cg, cb, height, baseWallH + crownH, 0.35, seed, wallStyle, ux, uy, uz, u1, baseWallH + crownH)
+              const v3 = pushVert(t0[0], t0[1], t0[2], nx, ny, nz, cr, cg, cb, height, baseWallH + crownH, 0.35, seed, wallStyle, ux, uy, uz, u0, baseWallH + crownH)
               indices.push(v0, v2, v1, v0, v3, v2)
             }
 
@@ -1466,7 +1487,7 @@ export class RealCitySystem extends Subsystem {
                 const cBaseIdx = vertCount
                 for (let k = 0; k < cRoofPts.length; k++) {
                   const rp = cRoofPts[k]
-                  pushVert(rp[0], rp[1], rp[2], upX, upY, upZ, cr, cg, cb, height, baseWallH + crownH, 1, seed, ux, uy, uz, rp[3], rp[4])
+                  pushVert(rp[0], rp[1], rp[2], upX, upY, upZ, cr, cg, cb, height, baseWallH + crownH, 1, seed, 6, ux, uy, uz, rp[3], rp[4])
                 }
                 for (let ti = 0; ti < cTris.length; ti += 3) {
                   indices.push(cBaseIdx + cTris[ti], cBaseIdx + cTris[ti + 2], cBaseIdx + cTris[ti + 1])
@@ -1486,6 +1507,7 @@ export class RealCitySystem extends Subsystem {
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3))
     geo.setAttribute('aColor', new THREE.Float32BufferAttribute(col, 3))
     geo.setAttribute('aMeta', new THREE.Float32BufferAttribute(meta, 4))
+    geo.setAttribute('aStyle', new THREE.Float32BufferAttribute(styleArr, 1))
     geo.setAttribute('aUnitDir', new THREE.Float32BufferAttribute(unitDirs, 3))
     geo.setAttribute('aLocalXZ', new THREE.Float32BufferAttribute(localXZ, 2))
     geo.setIndex(
@@ -2504,6 +2526,7 @@ export class RealCitySystem extends Subsystem {
       this._disposeTile(rec)
     }
     this._tiles.clear()
+    this._facadeAtlas?.dispose()
     this._buildingMat?.dispose()
     this._waterMat?.dispose()
     this._roadMat?.dispose()

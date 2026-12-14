@@ -5,6 +5,7 @@ import { Hud } from './ui/Hud.js'
 
 // Core Living-World Subsystems (drop in a new folder under src/sim/<name>/ and register in one line!)
 import { AstronomySim } from './sim/astronomy/AstronomySim.js'
+import { createSkyEnvironmentIBL } from './sim/astronomy/SkyEnvironmentIBL.js'
 import { AuroraSim } from './sim/astronomy/AuroraSim.js'
 import { PlanetSystem } from './sim/planet/PlanetSystem.js'
 import { WeatherSim } from './sim/weather/WeatherSim.js'
@@ -158,6 +159,19 @@ async function bootstrap() {
   await renderer.init()
 
   const scene = new THREE.Scene()
+  let skyIBL = null
+  try {
+    skyIBL = createSkyEnvironmentIBL(renderer)
+    if (skyIBL?.envMap) {
+      scene.environment = skyIBL.envMap
+      scene.environmentIntensity = 0.85
+    }
+  } catch (err) {
+    console.warn('[The Matrix] SkyEnvironmentIBL init fallback (continuing without PMREM IBL):', err)
+  }
+  window.addEventListener('beforeunload', () => {
+    skyIBL?.dispose?.()
+  })
   const camera = new THREE.PerspectiveCamera(
     55,
     window.innerWidth / window.innerHeight,
