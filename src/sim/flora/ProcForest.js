@@ -12,8 +12,8 @@ import {
 import { createForestModel } from '../../vendor/procthreetree/forest/model.js'
 import { upgradeTreeToWebGPU } from '../../vendor/procthreetree/webgpu.js'
 
-const REAL_EARTH_POOL_CAPACITY = 400
-const REAL_EARTH_MAX_DIST = 5500
+const REAL_EARTH_POOL_CAPACITY = 200
+const REAL_EARTH_MAX_DIST = 1800
 
 const FOREST_SPECIES = [
   {
@@ -183,7 +183,7 @@ export class ProcForest extends Subsystem {
       try {
         const tree = createForestModel(
           { species: spec.species, seed: spec.seed },
-          { detail: 0.08, resolution: 128, meshlets: false },
+          { detail: 0.02, resolution: 128, meshlets: false },
         )
         upgradeTreeToWebGPU(tree, { meshlet: false, wind: true })
 
@@ -348,7 +348,8 @@ export class ProcForest extends Subsystem {
       mesh.count = 0
       mesh.name = `ProcForestReal_${spec.species.replace(/\s+/g, '_')}_${part.name}`
       mesh.frustumCulled = false
-      mesh.castShadow = true
+      // Bark trunks cast crisp shadows; skip alpha-tested leaf cards in the shadow map for 4x+ street FPS!
+      mesh.castShadow = part.name !== 'leaf'
       mesh.receiveShadow = true
 
       if (part.name === 'leaf') {
@@ -498,6 +499,8 @@ export class ProcForest extends Subsystem {
     const sampleElev = worldState.planet.sampleRealElevation
     const checkRidge = cullingEnabled && camAlt < 1400 && typeof sampleElev === 'function'
     const maxDist2 = REAL_EARTH_MAX_DIST * REAL_EARTH_MAX_DIST
+    const fwd = worldState.camera.lookDirECEF
+    const hasFwd = Boolean(fwd)
     const color = this._tmpColor
 
     let visibleTotal = 0
@@ -518,6 +521,8 @@ export class ProcForest extends Subsystem {
         const dz = ecef.z - camECEF.z
         const dist2 = dx * dx + dy * dy + dz * dz
         if (dist2 > maxDist2) continue
+        // Skip trees well behind the camera frustum (keep 60m margin for nearby shadows/canopies)
+        if (hasFwd && dist2 > 60 * 60 && dx * fwd.x + dy * fwd.y + dz * fwd.z < -45) continue
 
         // Curved-Earth spherical horizon culling
         const sR = Math.hypot(ecef.x, ecef.y, ecef.z) || R_EARTH

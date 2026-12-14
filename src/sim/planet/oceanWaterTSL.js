@@ -227,16 +227,17 @@ export function evaluateOceanWaterTSL({
     tShelfToAbyss,
   )
 
-  // Beer-Lambert optical attenuation lets real coral reefs & turquoise shallows shine through!
+  // Beer-Lambert optical attenuation lets coral reefs & shallow shoals shine through while
+  // unifying harbor/bay/shelf water color (eliminates Esri pale-cyan ocean tile color seams!).
   const beerTrans = vec3(
-    exp(depthShelf.mul(-0.24)),
-    exp(depthShelf.mul(-0.085)),
-    exp(depthShelf.mul(-0.045)),
+    exp(depthShelf.mul(-0.26)),
+    exp(depthShelf.mul(-0.095)),
+    exp(depthShelf.mul(-0.05)),
   )
-  const seabedTinted = satRgb.mul(mix(vec3(0.62, 0.90, 0.96), vec3(1.0, 1.0, 1.0), beerTrans))
-  const deepOverride = mix(float(0.32), float(0.88), smoothstep(12.0, 360.0, depthShelf))
-  const shallowBoost = exp(depthShelf.mul(-0.085)).mul(0.16)
-  const satBlend = clamp(float(1.0).sub(deepOverride).add(shallowBoost), 0.12, 0.78)
+  const seabedTinted = satRgb.mul(mix(vec3(0.56, 0.86, 0.94), vec3(1.0, 1.0, 1.0), beerTrans))
+  const deepOverride = mix(float(0.62), float(0.92), smoothstep(4.0, 140.0, depthShelf))
+  const shallowBoost = exp(depthShelf.mul(-0.22)).mul(0.16)
+  const satBlend = clamp(float(1.0).sub(deepOverride).add(shallowBoost), 0.08, 0.46)
   const oceanBaseCol = mix(bathyBase, seabedTinted, satBlend)
 
   // 3. True Spherical Orthonormal Tangent Basis `(T, B, N)` from `nWorld`

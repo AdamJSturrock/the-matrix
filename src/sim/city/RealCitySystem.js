@@ -46,7 +46,7 @@ const MAX_VERTS_PER_MESH = 60_000
 const MAX_TREES_PER_TILE = 350
 const MAX_PROC_TREES_PER_TILE = 180
 const MAX_PARK_SITES_PER_TILE = 180
-const ROAD_SUBDIV_METERS = 18.0
+const ROAD_SUBDIV_METERS = 36.0
 const DEM_PROBE_UVS = [
   [0.5, 0.5],
   [0.2, 0.2],
@@ -1521,6 +1521,9 @@ export class RealCitySystem extends Subsystem {
       if (props.intermittent === 1) continue
 
       const cls = props.class ?? ''
+      // Let RealEarthQuadtree's per-pixel TSL ocean shader own all oceans, seas, bays, and straits
+      // seamlessly across the entire globe (prevents L-shaped z14 city-tile water boundaries!).
+      if (cls === 'ocean' || cls === 'sea' || cls === 'bay' || cls === 'strait') continue
       const isInlandPond = cls === 'pond' || cls === 'lake' || cls === 'swimming_pool' || cls === 'fountain' ? 1.0 : 0.0
       const extent = f.extent || 4096
       const polygons = classifyRings(f.loadGeometry())
