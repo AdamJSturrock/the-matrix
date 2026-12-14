@@ -53,10 +53,10 @@ export const CAMERA_PRESETS = {
     sublabel: '420 km',
     altitude: 420_000,
     aboveTerrain: false,
-    latOffsetDeg: -6.5,
-    lonOffsetDeg: -4.2,
-    yaw: 0.45,
-    pitch: -0.78,
+    latOffsetDeg: -4.5,
+    lonOffsetDeg: 6.5,
+    yaw: 0.35,
+    pitch: -0.52,
   },
   orbit: {
     id: 'orbit',
@@ -64,10 +64,10 @@ export const CAMERA_PRESETS = {
     sublabel: '12.5 Mm',
     altitude: 12_500_000,
     aboveTerrain: false,
-    latOffsetDeg: 8,
-    lonOffsetDeg: -22,
+    latOffsetDeg: 10,
+    lonOffsetDeg: 24,
     yaw: 0.0,
-    pitch: -1.48,
+    pitch: -1.56,
   },
 }
 
@@ -422,12 +422,14 @@ export class CameraRig {
       this.yaw = lerp(this.yaw, this.targetYaw, smooth)
       this.pitch = lerp(this.pitch, this.targetPitch, smooth)
 
-      // Keep camera above local valley terrain when near anchor site
+      // Keep camera above the REAL 6,371 km spherical terrain ANYWHERE on Earth!
       const rawECEF = latLonAltToECEF(this.latDeg, this.lonDeg, this.altitude)
-      const localCheck = this.anchorFrame.ecefToLocalMeters(rawECEF)
-      if (Math.hypot(localCheck.x, localCheck.z) < 2850 && this.altitude < 600) {
-        const terrainH = Math.max(0, ws.planet.sampleLocalHeight(localCheck.x, localCheck.z))
-        const minAlt = terrainH + 1.5
+      if (this.altitude < 12_000) {
+        const rawR = Math.hypot(rawECEF.x, rawECEF.y, rawECEF.z) || R_EARTH
+        const surfElev = ws.planet.sampleElevationECEF
+          ? ws.planet.sampleElevationECEF(rawECEF.x / rawR, rawECEF.y / rawR, rawECEF.z / rawR, 15)
+          : 0
+        const minAlt = Math.max(ws.astronomy.tideMeters ?? 0, surfElev) + 1.6
         if (this.altitude < minAlt) {
           this.altitude = minAlt
           this.targetAltitude = Math.max(this.targetAltitude, minAlt)
