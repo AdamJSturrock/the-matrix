@@ -36,6 +36,215 @@ body,
   display: block;
   width: 100%;
   height: 100%;
+  transition: filter 0.22s ease;
+}
+
+/* God's-Eye Vision Lenses — GPU-composited CSS filters + tactical sensor overlays
+   (zero interference with WebGPU logarithmicDepthBuffer or alpha blending) */
+#viewport[data-lens="flir"] canvas {
+  filter: grayscale(1) contrast(1.68) brightness(1.06) sepia(0.88) hue-rotate(-32deg) saturate(2.75);
+}
+
+#viewport[data-lens="nvg"] canvas {
+  filter: grayscale(1) brightness(1.36) contrast(1.42) sepia(1) hue-rotate(68deg) saturate(3.2);
+}
+
+#viewport[data-lens="radar"] canvas {
+  filter: grayscale(1) contrast(1.38) brightness(0.78) sepia(1) hue-rotate(155deg) saturate(2.6);
+}
+
+.lens-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+  overflow: hidden;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.lens-overlay[data-lens="flir"],
+.lens-overlay[data-lens="nvg"],
+.lens-overlay[data-lens="radar"] {
+  opacity: 1;
+}
+
+.lens-scanlines {
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 0, 0, 0) 0px,
+    rgba(0, 0, 0, 0) 2px,
+    rgba(0, 0, 0, 0.16) 3px,
+    rgba(0, 0, 0, 0.16) 4px
+  );
+}
+
+.lens-vignette {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at center, rgba(0, 0, 0, 0) 48%, rgba(0, 0, 0, 0.62) 100%);
+}
+
+.lens-overlay[data-lens="nvg"] .lens-vignette {
+  background: radial-gradient(
+    circle at center,
+    rgba(22, 255, 110, 0.04) 36%,
+    rgba(2, 20, 8, 0.35) 68%,
+    rgba(0, 8, 3, 0.88) 100%
+  );
+}
+
+.lens-overlay[data-lens="flir"] .lens-vignette {
+  background: radial-gradient(
+    circle at center,
+    rgba(255, 140, 40, 0.02) 45%,
+    rgba(24, 6, 2, 0.52) 100%
+  );
+}
+
+.lens-overlay[data-lens="radar"] .lens-vignette {
+  background:
+    radial-gradient(circle at center, rgba(56, 189, 248, 0.06) 0%, rgba(2, 12, 24, 0.42) 72%, rgba(1, 6, 14, 0.78) 100%);
+}
+
+.lens-reticle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 150px;
+  height: 150px;
+  transform: translate(-50%, -50%);
+}
+
+.lens-reticle::before,
+.lens-reticle::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  background: currentColor;
+  opacity: 0.6;
+}
+
+.lens-reticle::before {
+  width: 64px;
+  height: 1px;
+}
+
+.lens-reticle::after {
+  width: 1px;
+  height: 64px;
+}
+
+.lens-reticle-ring {
+  position: absolute;
+  inset: 14px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  opacity: 0.45;
+}
+
+.lens-overlay[data-lens="flir"] .lens-reticle {
+  color: #fb923c;
+}
+
+.lens-overlay[data-lens="nvg"] .lens-reticle {
+  color: #4ade80;
+}
+
+.lens-overlay[data-lens="radar"] .lens-reticle {
+  color: #38bdf8;
+  width: 340px;
+  height: 340px;
+}
+
+.lens-radar-rings,
+.lens-radar-sweep {
+  display: none;
+}
+
+.lens-overlay[data-lens="radar"] .lens-radar-rings {
+  display: block;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(74vh, 74vw);
+  height: min(74vh, 74vw);
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  box-shadow:
+    inset 0 0 0 1px rgba(56, 189, 248, 0.1),
+    0 0 24px rgba(56, 189, 248, 0.12);
+  background:
+    repeating-radial-gradient(
+      circle at center,
+      rgba(56, 189, 248, 0) 0px,
+      rgba(56, 189, 248, 0) 74px,
+      rgba(56, 189, 248, 0.22) 75px,
+      rgba(56, 189, 248, 0) 76px
+    );
+}
+
+.lens-overlay[data-lens="radar"] .lens-radar-sweep {
+  display: block;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(74vh, 74vw);
+  height: min(74vh, 74vw);
+  margin-left: calc(min(74vh, 74vw) * -0.5);
+  margin-top: calc(min(74vh, 74vw) * -0.5);
+  border-radius: 50%;
+  background: conic-gradient(
+    from 0deg,
+    rgba(56, 189, 248, 0.26) 0deg,
+    rgba(56, 189, 248, 0.08) 28deg,
+    rgba(56, 189, 248, 0) 64deg,
+    rgba(56, 189, 248, 0) 360deg
+  );
+  animation: radar-sweep-spin 4.2s linear infinite;
+}
+
+@keyframes radar-sweep-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.lens-tag {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  background: rgba(2, 8, 14, 0.64);
+}
+
+.lens-overlay[data-lens="flir"] .lens-tag {
+  color: #fb923c;
+}
+
+.lens-overlay[data-lens="nvg"] .lens-tag {
+  color: #4ade80;
+}
+
+.lens-overlay[data-lens="radar"] .lens-tag {
+  color: #38bdf8;
+}
+
+.lens-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
 }
 
 #hud-root {

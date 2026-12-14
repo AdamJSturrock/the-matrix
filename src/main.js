@@ -8,6 +8,8 @@ import { AstronomySim } from './sim/astronomy/AstronomySim.js'
 import { PlanetSystem } from './sim/planet/PlanetSystem.js'
 import { WeatherSim } from './sim/weather/WeatherSim.js'
 import { HorizonGrassSystem } from './sim/flora/HorizonGrassSystem.js'
+import { WeedsHabitats } from './sim/flora/WeedsHabitats.js'
+import { ProcForest } from './sim/flora/ProcForest.js'
 import { LiveTelemetrySim } from './sim/telemetry/LiveTelemetrySim.js'
 import { CrowdSim } from './sim/agents/CrowdSim.js'
 
@@ -43,6 +45,8 @@ async function bootstrap() {
     .register(new PlanetSystem())
     .register(new WeatherSim())
     .register(new HorizonGrassSystem())
+    .register(new WeedsHabitats())
+    .register(new ProcForest())
     .register(new LiveTelemetrySim())
     .register(new CrowdSim())
 
@@ -52,8 +56,82 @@ async function bootstrap() {
   const cameraRig = new CameraRig(camera, renderer.domElement, kernel)
   const hud = new Hud(hudEl, kernel, cameraRig)
 
-  // Expose clean debug handle on window for live inspection & scripting
-  window.__THE_MATRIX__ = { kernel, cameraRig, hud, THREE }
+  // Expose clean scripting / MCP-ready telemetry & camera control API
+  window.__THE_MATRIX__ = {
+    kernel,
+    cameraRig,
+    hud,
+    THREE,
+    setLens(lensId) {
+      return hud.setLens(lensId)
+    },
+    flyTo(target) {
+      cameraRig.flyTo(target)
+      hud.refresh(true)
+      return {
+        preset: cameraRig.activePreset,
+        latDeg: cameraRig.targetLatDeg,
+        lonDeg: cameraRig.targetLonDeg,
+        altitude: cameraRig.targetAltitude,
+      }
+    },
+    rideAlong(entityId) {
+      cameraRig.setRideAlong(entityId ?? null)
+      hud.refresh(true)
+      return cameraRig.rideAlongId
+    },
+    getTelemetrySnapshot() {
+      const ws = kernel.worldState
+      return {
+        simDate: ws.simDate.toISOString(),
+        paused: ws.paused,
+        timeScale: ws.timeScale,
+        visionLens: ws.visionLens,
+        perf: { ...ws.perf },
+        camera: {
+          preset: ws.camera.preset,
+          rideAlongId: ws.camera.rideAlongId,
+          latDeg: ws.camera.latDeg,
+          lonDeg: ws.camera.lonDeg,
+          altitude: ws.camera.altitude,
+          localPos: { ...ws.camera.localPos },
+        },
+        toggles: { ...ws.toggles },
+        astronomy: {
+          sunElevationDeg: ws.astronomy.sunElevationDeg,
+          sunAzimuthDeg: ws.astronomy.sunAzimuthDeg,
+          moonPhase: ws.astronomy.moonPhase,
+          tideMeters: ws.astronomy.tideMeters,
+        },
+        weather: {
+          source: ws.weather.source,
+          windSpeedMs: ws.weather.windSpeedMs,
+          windDirDeg: ws.weather.windDirDeg,
+          pressureHpa: ws.weather.pressureHpa,
+          temperatureC: ws.weather.temperatureC,
+          cloudCover: ws.weather.cloudCover,
+          stormIndex: ws.weather.stormIndex,
+        },
+        flora: {
+          totalInstances: ws.flora.totalInstances,
+          visibleInstances: ws.flora.visibleInstances,
+          culledPercent: ws.flora.culledPercent,
+          habitatZones: ws.flora.habitatZones,
+          horizonSectors: ws.flora.horizonSectors,
+          horizonSteps: ws.flora.horizonSteps,
+          culling: {
+            grass: { ...ws.flora.culling.grass },
+            crops: { ...ws.flora.culling.crops },
+            trees: { ...ws.flora.culling.trees },
+            agents: { ...ws.flora.culling.agents },
+          },
+        },
+        telemetryCounts: { ...ws.telemetry.counts },
+        agents: { ...ws.agents },
+        subsystems: kernel.collectTelemetry(),
+      }
+    },
+  }
 
   window.addEventListener('resize', () => {
     camera.aspect = window.innerWidth / window.innerHeight

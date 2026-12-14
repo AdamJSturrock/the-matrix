@@ -8,15 +8,24 @@ import {
   sin,
   uniform,
   uv,
-  vec2,
   vec3,
 } from 'three/tsl'
 import { Subsystem } from '../../core/Subsystem.js'
-import { TAU, clamp, fbm2D, pcgHash } from '../../core/constants.js'
+import { TAU, fbm2D, pcgHash } from '../../core/constants.js'
 
-const N_HORIZON_SECTORS = 72 // 5° azimuthal horizon buckets around camera
-const MARCH_STEPS = 20 // Terrain height samples per radial horizon ray
-const HORIZON_MAX_DIST = 460 // Local grass field horizon radius (meters)
+const N_HORIZON_SECTORS = 180 // 2° azimuthal horizon buckets around camera
+const MARCH_STEPS = 48 // Quadratic-spaced terrain height samples per radial ray
+const HORIZON_MIN_DIST = 8 // Near clip for horizon marching (meters)
+const HORIZON_MAX_DIST = 1800 // Covers grass, WeedsJS habitats, ProcForest, and CrowdSim
+const HORIZON_SPAN = HORIZON_MAX_DIST - HORIZON_MIN_DIST
+const DEBUG_RAY_STRIDE = 5 // Draw radial sightline fan every 10° (36 rays)
+
+// Precomputed quadratic step distances (fine near camera, wide toward distant ridges)
+const STEP_DISTANCES = new Float32Array(MARCH_STEPS)
+for (let s = 0; s < MARCH_STEPS; s++) {
+  const u = s / (MARCH_STEPS - 1)
+  STEP_DISTANCES[s] = HORIZON_MIN_DIST + HORIZON_SPAN * u * u
+}
 
 /**
  * Build a multi-blade crossed grass tuft BufferGeometry (3 angled tapered blades per tuft).
@@ -63,27 +72,36 @@ function createGrassTuftGeometry() {
 
 /**
  * HorizonGrassSystem:
- *  - Grassworks-inspired Radial Terrain Horizon Culling (`N_HORIZON_SECTORS = 72` radial rays)
- *    that hides grass/wildflower clumps occluded behind intervening ridges & hills!
- *  - Organic PCG-hashed clumped grass & wildflower scatter (zero grid regularity) with WebGPU TSL wind sway
- *  - Paired with procedural valley canopy trees + plug-in hooks for:
- *      - `ProcThreeTree` (`threejs-tree-gen/webgpu` forest models)
- *      - `WeedsJS`-style agricultural crop / vineyard habitat zones (`registerHabitatZone`)
+ *  - High-resolution Grassworks-inspired Radial Terrain Horizon Culler
+ *    (`180` azimuth sectors × `48` quadratic-spaced steps = 8,640 per-step running max slopes)
+ *    that prevents distant ridges from falsely occluding closer hills, and shares
+ *    `worldState.flora.isHorizonOccluded(x, z, topY)` with `WeedsHabitats`, `ProcForest`,
+ *    and `CrowdSim`!
+ *  - Live 3D Horizon Debug Overlay (`toggles.horizonDebug`) drawing the 360° horizon ridge
+ *    ring + radial sightline fan around the camera
+ *  - Organic PCG-hashed clumped grass & wildflower scatter with WebGPU TSL wind sway
  */
 export class HorizonGrassSystem extends Subsystem {
   constructor() {
-    super({ id: 'flora', label: 'Flora & Horizon Grass', priority: 40 })
+    super({ id: 'flora', label: 'Flora & Horizon Culler', priority: 40 })
     this._grassMesh = null
-    this._treeTrunks = null
-    this._treeCanopies = null
-    this._vineyardMesh = null
+    this._debugGroup = null
+    this._debugRing = null
+    this._debugRays = null
 
     // Precomputed static clump descriptors for fast horizon-culling pass
     this._clumps = []
-    this._horizonSlopes = new Float32Array(N_HORIZON_SECTORS)
-    this._horizonDistances = new Float32Array(N_HORIZON_SECTORS)
 
-    // Plug-in registries for ProcThreeTree & WeedsJS habitat zones
+    // Per-step running max slope table: horizonSlopes[az * MARCH_STEPS + step]
+    this._horizonSlopes = new Float32Array(N_HORIZON_SECTORS * MARCH_STEPS)
+    this._ridgePoints = new Float32Array(N_HORIZON_SECTORS * 3)
+    this._horizonActive = false
+    this._horizonCamX = 0
+    this._horizonCamY = 0
+    this._horizonCamZ = 0
+    this._horizonVersion = 0
+
+    // Optional plug-in registries for external contributors
     this._treeFactory = null
     this._habitatZones = []
 
@@ -92,22 +110,19 @@ export class HorizonGrassSystem extends Subsystem {
 
     this._dummy = new THREE.Object3D()
     this._lastCamX = Number.NaN
+    this._lastCamY = Number.NaN
     this._lastCamZ = Number.NaN
     this._lastCullingEnabled = null
+    this._lastDebugEnabled = null
     this._visibleCount = 0
   }
 
-  /**
-   * Optional plug-in hook to replace stylized canopy trees with full `ProcThreeTree`
-   * (`threejs-tree-gen/webgpu`) procedural forests.
-   */
+  /** Optional plug-in hook for custom procedural forest factories. */
   registerTreeFactory(factoryFn) {
     this._treeFactory = factoryFn
   }
 
-  /**
-   * Register a `WeedsJS`-style crop, orchard, or wildflower habitat zone in local valley meters.
-   */
+  /** Register an agricultural, vineyard, or wildflower habitat zone descriptor. */
   registerHabitatZone(zone) {
     this._habitatZones.push(zone)
     if (this.ctx) {
@@ -120,29 +135,25 @@ export class HorizonGrassSystem extends Subsystem {
     const { roots, worldState } = ctx
     const sampleH = worldState.planet.sampleLocalHeight
 
-    // Default WeedsJS-style sunlit hillside vineyard habitat zone
-    this.registerHabitatZone({
-      id: 'coastal-vineyard',
-      kind: 'vineyard',
-      centerX: 195,
-      centerZ: -85,
-      width: 110,
-      depth: 85,
-      rowSpacing: 4.5,
-    })
-
     this._buildHorizonGrass(roots.localRoot, sampleH)
-    this._buildValleyTrees(roots.localRoot, sampleH)
-    this._buildHabitatVineyard(roots.localRoot, sampleH)
+    this._buildHorizonDebugOverlay(roots.localRoot)
 
+    // Expose shared radial terrain horizon occlusion query on the worldState blackboard
+    worldState.flora.horizonSectors = N_HORIZON_SECTORS
+    worldState.flora.horizonSteps = MARCH_STEPS
+    worldState.flora.isHorizonOccluded = (x, z, topY) => this.isHorizonOccluded(x, z, topY)
+    worldState.flora.culling.grass = {
+      visible: this._clumps.length,
+      total: this._clumps.length,
+      culled: 0,
+    }
     worldState.flora.totalInstances = this._clumps.length
     worldState.flora.visibleInstances = this._clumps.length
-    worldState.flora.habitatZones = this._habitatZones.length
   }
 
   _buildHorizonGrass(parent, sampleH) {
-    const targetCount = 4800
-    const radius = 390
+    const targetCount = 5200
+    const radius = 420
     const geo = createGrassTuftGeometry()
 
     // WebGPU TSL wind-bending grass material
@@ -167,27 +178,26 @@ export class HorizonGrassSystem extends Subsystem {
       return mix(rootCol, tipCol, uv().y)
     })()
 
-    // Organic PCG-hashed clumped scatter (biased to valley meadows & wildflower pockets above shoreline)
+    // Organic PCG-hashed clumped scatter across valley meadows above shoreline
     const color = new THREE.Color()
     const clumps = []
     let seed = 101
     while (clumps.length < targetCount && seed < targetCount * 6) {
       seed++
-      // Radial polar scatter with subtle organic clumping via 2D fBM density mask
       const r = Math.sqrt(pcgHash(seed, 1, 17)) * radius
       const theta = pcgHash(seed, 2, 17) * TAU
       const x = Math.cos(theta) * r + 15
       const z = Math.sin(theta) * r + 75
 
       const density = fbm2D(x * 0.018 + 3.1, z * 0.018 - 1.7, 3, 303)
-      if (pcgHash(seed, 3, 17) > density * 1.15) continue
+      if (pcgHash(seed, 3, 17) > density * 1.18) continue
 
       const y = sampleH(x, z)
-      if (y < 2.2 || y > 135) continue // stay above tidal shoreline & below barren rock peaks
+      if (y < 2.2 || y > 135) continue
 
       const scale = 0.7 + pcgHash(seed, 4, 17) * 1.25
       const rotY = pcgHash(seed, 5, 17) * TAU
-      const isWildflower = pcgHash(seed, 6, 17) > 0.91
+      const isWildflower = pcgHash(seed, 6, 17) > 0.92
 
       clumps.push({ x, y, z, scale, rotY, isWildflower, tint: pcgHash(seed, 7, 17) })
     }
@@ -206,7 +216,6 @@ export class HorizonGrassSystem extends Subsystem {
       mesh.setMatrixAt(i, this._dummy.matrix)
 
       if (c.isWildflower) {
-        // Golden poppy / lupine wildflower accents
         if (c.tint > 0.5) color.setRGB(0.96, 0.72, 0.16)
         else color.setRGB(0.62, 0.56, 0.96)
       } else {
@@ -222,154 +231,139 @@ export class HorizonGrassSystem extends Subsystem {
     parent.add(mesh)
   }
 
-  _buildValleyTrees(parent, sampleH) {
-    // Stylized coastal cypress/oak groves (ready to be swapped with ProcThreeTree via registerTreeFactory!)
-    const treePositions = []
-    for (let i = 0; i < 240; i++) {
-      const r = 45 + Math.sqrt(pcgHash(i, 11, 88)) * 1150
-      const theta = pcgHash(i, 12, 88) * TAU
-      const x = Math.cos(theta) * r + 80
-      const z = Math.sin(theta) * r - 40
-      const y = sampleH(x, z)
-      if (y < 7 || y > 130) continue
-      const grove = fbm2D(x * 0.005, z * 0.005, 3, 616)
-      if (grove < 0.44) continue
-      treePositions.push({
-        x,
-        y,
-        z,
-        scale: 0.75 + pcgHash(i, 13, 88) * 1.15,
-        rotY: pcgHash(i, 14, 88) * TAU,
-      })
-    }
+  _buildHorizonDebugOverlay(parent) {
+    const group = new THREE.Group()
+    group.name = 'HorizonDebugOverlay'
+    group.visible = false
 
-    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.44, 5.2, 7)
-    trunkGeo.translate(0, 2.6, 0)
-    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x4b3828, roughness: 0.94 })
+    // 360° horizon ridge silhouette ring (180 vertices)
+    const ringGeo = new THREE.BufferGeometry()
+    ringGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N_HORIZON_SECTORS * 3), 3))
+    const ringMat = new THREE.LineBasicMaterial({
+      color: 0x34d399,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: true,
+    })
+    const ring = new THREE.LineLoop(ringGeo, ringMat)
+    ring.frustumCulled = false
 
-    const canopyGeo = new THREE.DodecahedronGeometry(3.1, 1)
-    canopyGeo.scale(1.0, 1.28, 1.0)
-    canopyGeo.translate(0, 6.8, 0)
-    const canopyMat = new THREE.MeshStandardMaterial({ color: 0x244a22, roughness: 0.86 })
+    // Radial sightline fan rays from camera to dominant horizon crest per 10°
+    const rayCount = Math.ceil(N_HORIZON_SECTORS / DEBUG_RAY_STRIDE)
+    const rayGeo = new THREE.BufferGeometry()
+    rayGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(rayCount * 2 * 3), 3))
+    const rayMat = new THREE.LineBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.42,
+      depthTest: true,
+    })
+    const rays = new THREE.LineSegments(rayGeo, rayMat)
+    rays.frustumCulled = false
 
-    this._treeTrunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treePositions.length)
-    this._treeCanopies = new THREE.InstancedMesh(canopyGeo, canopyMat, treePositions.length)
-    const tint = new THREE.Color()
+    group.add(ring, rays)
+    parent.add(group)
 
-    for (let i = 0; i < treePositions.length; i++) {
-      const t = treePositions[i]
-      this._dummy.position.set(t.x, t.y, t.z)
-      this._dummy.rotation.set(0, t.rotY, 0)
-      this._dummy.scale.setScalar(t.scale)
-      this._dummy.updateMatrix()
-      this._treeTrunks.setMatrixAt(i, this._dummy.matrix)
-      this._treeCanopies.setMatrixAt(i, this._dummy.matrix)
-
-      const shade = 0.8 + pcgHash(i, 15, 88) * 0.35
-      tint.setRGB(0.18 * shade, 0.42 * shade, 0.16 * shade)
-      this._treeCanopies.setColorAt(i, tint)
-    }
-    this._treeTrunks.instanceMatrix.needsUpdate = true
-    this._treeCanopies.instanceMatrix.needsUpdate = true
-    if (this._treeCanopies.instanceColor) this._treeCanopies.instanceColor.needsUpdate = true
-
-    parent.add(this._treeTrunks, this._treeCanopies)
-  }
-
-  _buildHabitatVineyard(parent, sampleH) {
-    const zone = this._habitatZones[0]
-    if (!zone) return
-
-    const rowGeo = new THREE.BoxGeometry(1.1, 1.35, 2.2)
-    rowGeo.translate(0, 0.67, 0)
-    const rowMat = new THREE.MeshStandardMaterial({ color: 0x2e5822, roughness: 0.88 })
-
-    const posts = []
-    const halfW = zone.width * 0.5
-    const halfD = zone.depth * 0.5
-    for (let rx = -halfW; rx <= halfW; rx += zone.rowSpacing) {
-      for (let rz = -halfD; rz <= halfD; rz += 2.6) {
-        const x = zone.centerX + rx
-        const z = zone.centerZ + rz
-        const y = sampleH(x, z)
-        if (y < 4) continue
-        posts.push({ x, y, z })
-      }
-    }
-
-    this._vineyardMesh = new THREE.InstancedMesh(rowGeo, rowMat, posts.length)
-    this._vineyardMesh.name = 'HabitatVineyardRows'
-    for (let i = 0; i < posts.length; i++) {
-      this._dummy.position.set(posts[i].x, posts[i].y, posts[i].z)
-      this._dummy.rotation.set(0, 0, 0)
-      this._dummy.scale.set(1, 0.9 + pcgHash(i, 9, 44) * 0.25, 1)
-      this._dummy.updateMatrix()
-      this._vineyardMesh.setMatrixAt(i, this._dummy.matrix)
-    }
-    this._vineyardMesh.instanceMatrix.needsUpdate = true
-    parent.add(this._vineyardMesh)
+    this._debugGroup = group
+    this._debugRing = ring
+    this._debugRays = rays
   }
 
   /**
-   * Grassworks-inspired Radial Terrain Horizon Culling:
-   * Marches 72 azimuthal rays from the camera's local position across `sampleLocalHeight`
-   * to find the steepest intervening ridge angle per sector, then culls every grass tuft
-   * sitting below that horizon envelope!
+   * Build the 180 × 48 per-step running max terrain slope horizon table around `camLocal`.
+   * Each slot `horizonSlopes[az * MARCH_STEPS + step]` records the maximum intervening
+   * terrain elevation slope encountered strictly up to `STEP_DISTANCES[step]`.
    */
-  _updateRadialHorizonCulling(camLocal, sampleH, cullingEnabled) {
+  _rebuildHorizonTable(camLocal, sampleH) {
+    const cx = camLocal.x
+    const cy = camLocal.y
+    const cz = camLocal.z
+    this._horizonCamX = cx
+    this._horizonCamY = cy
+    this._horizonCamZ = cz
+
+    const slopes = this._horizonSlopes
+    const ridgePoints = this._ridgePoints
+
+    for (let az = 0; az < N_HORIZON_SECTORS; az++) {
+      const ang = (az / N_HORIZON_SECTORS) * TAU
+      const dx = Math.cos(ang)
+      const dz = Math.sin(ang)
+      const rowOffset = az * MARCH_STEPS
+
+      let runningMax = -1e9
+      let bestX = cx + dx * HORIZON_MAX_DIST
+      let bestY = cy
+      let bestZ = cz + dz * HORIZON_MAX_DIST
+
+      for (let step = 0; step < MARCH_STEPS; step++) {
+        const dist = STEP_DISTANCES[step]
+        const sx = cx + dx * dist
+        const sz = cz + dz * dist
+        const th = sampleH(sx, sz)
+        const slope = (th - cy) / dist
+        if (slope > runningMax) {
+          runningMax = slope
+          bestX = sx
+          bestY = th
+          bestZ = sz
+        }
+        slopes[rowOffset + step] = runningMax
+      }
+
+      ridgePoints[az * 3] = bestX
+      ridgePoints[az * 3 + 1] = bestY + 1.8
+      ridgePoints[az * 3 + 2] = bestZ
+    }
+  }
+
+  /**
+   * Shared Radial Terrain Horizon Occlusion query used by Grass, WeedsJS Habitats,
+   * ProcThreeTree Forests, and CrowdSim agents.
+   *
+   * Tests whether the top of an object `(x, z, topY)` lies strictly below the intervening
+   * terrain horizon silhouette in front of it. Tall trees peeking above a ridge remain visible!
+   */
+  isHorizonOccluded(x, z, topY) {
+    if (!this._horizonActive) return false
+
+    const dx = x - this._horizonCamX
+    const dz = z - this._horizonCamZ
+    const dist = Math.hypot(dx, dz)
+
+    if (dist <= HORIZON_MIN_DIST + 4 || dist >= HORIZON_MAX_DIST) return false
+
+    // Map distance back to the quadratic step strictly IN FRONT of this object
+    const u = Math.sqrt((dist - HORIZON_MIN_DIST) / HORIZON_SPAN)
+    const step = Math.floor(u * (MARCH_STEPS - 1)) - 1
+    if (step < 0) return false
+
+    let ang = Math.atan2(dz, dx)
+    if (ang < 0) ang += TAU
+    const fSector = (ang / TAU) * N_HORIZON_SECTORS
+    const az0 = Math.floor(fSector) % N_HORIZON_SECTORS
+    const az1 = (az0 + 1) % N_HORIZON_SECTORS
+
+    // Conservative minimum across bracketing sectors prevents false edge popping
+    const s0 = this._horizonSlopes[az0 * MARCH_STEPS + step]
+    const s1 = this._horizonSlopes[az1 * MARCH_STEPS + step]
+    const interveningSlope = s0 < s1 ? s0 : s1
+
+    const objTopSlope = (topY - this._horizonCamY) / dist
+    return objTopSlope < interveningSlope - 0.012
+  }
+
+  _updateGrassMatrices(cullingEnabled) {
     const clumps = this._clumps
     const mesh = this._grassMesh
     if (!mesh || clumps.length === 0) return
 
-    const cx = camLocal.x
-    const cy = camLocal.y
-    const cz = camLocal.z
-
-    if (cullingEnabled) {
-      for (let s = 0; s < N_HORIZON_SECTORS; s++) {
-        const ang = (s / N_HORIZON_SECTORS) * TAU
-        const dx = Math.cos(ang)
-        const dz = Math.sin(ang)
-        let maxSlope = -1e9
-        let ridgeDist = HORIZON_MAX_DIST
-
-        for (let step = 1; step <= MARCH_STEPS; step++) {
-          const dist = (step / MARCH_STEPS) * HORIZON_MAX_DIST
-          const th = sampleH(cx + dx * dist, cz + dz * dist)
-          const slope = (th - cy) / dist
-          if (slope > maxSlope) {
-            maxSlope = slope
-            ridgeDist = dist
-          }
-        }
-        this._horizonSlopes[s] = maxSlope
-        this._horizonDistances[s] = ridgeDist
-      }
-    }
-
     let visible = 0
     for (let i = 0; i < clumps.length; i++) {
       const c = clumps[i]
-      let keep = true
+      const occluded = cullingEnabled && this.isHorizonOccluded(c.x, c.z, c.y + c.scale * 0.85)
 
-      if (cullingEnabled) {
-        const dx = c.x - cx
-        const dz = c.z - cz
-        const dist = Math.hypot(dx, dz)
-
-        if (dist > 14) {
-          let ang = Math.atan2(dz, dx)
-          if (ang < 0) ang += TAU
-          const sector = Math.min(N_HORIZON_SECTORS - 1, Math.floor((ang / TAU) * N_HORIZON_SECTORS))
-          const clumpTopSlope = (c.y + c.scale * 0.9 - cy) / dist
-          // Cull if behind the sector's horizon ridge and below the ridge sightline
-          if (dist > this._horizonDistances[sector] && clumpTopSlope < this._horizonSlopes[sector] - 0.015) {
-            keep = false
-          }
-        }
-      }
-
-      if (keep) {
+      if (!occluded) {
         visible++
         this._dummy.position.set(c.x, c.y, c.z)
         this._dummy.rotation.set(0, c.rotY, 0)
@@ -384,6 +378,31 @@ export class HorizonGrassSystem extends Subsystem {
 
     mesh.instanceMatrix.needsUpdate = true
     this._visibleCount = visible
+  }
+
+  _updateDebugOverlayGeometry() {
+    if (!this._debugRing || !this._debugRays) return
+
+    const ringPos = this._debugRing.geometry.attributes.position
+    ringPos.array.set(this._ridgePoints)
+    ringPos.needsUpdate = true
+
+    const rayPos = this._debugRays.geometry.attributes.position
+    const arr = rayPos.array
+    const ox = this._horizonCamX
+    const oy = this._horizonCamY - 0.8
+    const oz = this._horizonCamZ
+
+    let ptr = 0
+    for (let az = 0; az < N_HORIZON_SECTORS; az += DEBUG_RAY_STRIDE) {
+      arr[ptr++] = ox
+      arr[ptr++] = oy
+      arr[ptr++] = oz
+      arr[ptr++] = this._ridgePoints[az * 3]
+      arr[ptr++] = this._ridgePoints[az * 3 + 1]
+      arr[ptr++] = this._ridgePoints[az * 3 + 2]
+    }
+    rayPos.needsUpdate = true
   }
 
   render(renderer, scene, camera, worldState) {
@@ -401,49 +420,98 @@ export class HorizonGrassSystem extends Subsystem {
     this._uWind.value.set(ws.weather.windVector.x, ws.weather.windVector.z)
 
     // Altitude-based LOD visibility
+    const inValleyRange = alt < 2400 && distFromAnchor < 2600
     const showGrass = alt < 1800 && distFromAnchor < 2200
-    const showTrees = alt < 14_000 && distFromAnchor < 18_000
     this._grassMesh.visible = showGrass
-    this._treeTrunks.visible = showTrees
-    this._treeCanopies.visible = showTrees
-    if (this._vineyardMesh) this._vineyardMesh.visible = alt < 6500 && distFromAnchor < 8000
 
-    // Re-evaluate Radial Terrain Horizon Culling whenever camera moves > 2 m or toggle flips
-    const cullingEnabled = ws.toggles.horizonCulling
+    const cullingEnabled = Boolean(ws.toggles.horizonCulling)
+    const debugEnabled = Boolean(ws.toggles.horizonDebug) && inValleyRange
+    this._horizonActive = cullingEnabled && inValleyRange
+
     const moved =
       Number.isNaN(this._lastCamX) ||
       Math.hypot(localPos.x - this._lastCamX, localPos.z - this._lastCamZ) > 2.0 ||
-      cullingEnabled !== this._lastCullingEnabled
+      Math.abs(localPos.y - this._lastCamY) > 1.5 ||
+      cullingEnabled !== this._lastCullingEnabled ||
+      debugEnabled !== this._lastDebugEnabled
 
-    if (showGrass && moved) {
-      this._updateRadialHorizonCulling(localPos, ws.planet.sampleLocalHeight, cullingEnabled)
+    if (inValleyRange && moved) {
+      if (cullingEnabled || debugEnabled) {
+        this._rebuildHorizonTable(localPos, ws.planet.sampleLocalHeight)
+      }
+      if (showGrass) {
+        this._updateGrassMatrices(cullingEnabled)
+      }
+      if (debugEnabled) {
+        this._updateDebugOverlayGeometry()
+      }
+      this._horizonVersion++
+      ws.flora.horizonVersion = this._horizonVersion
+
       this._lastCamX = localPos.x
+      this._lastCamY = localPos.y
       this._lastCamZ = localPos.z
       this._lastCullingEnabled = cullingEnabled
+      this._lastDebugEnabled = debugEnabled
+    } else if (!inValleyRange && this._lastCullingEnabled !== false) {
+      this._horizonVersion++
+      ws.flora.horizonVersion = this._horizonVersion
+      this._lastCullingEnabled = false
     }
 
-    const total = this._clumps.length
-    const vis = showGrass ? this._visibleCount : 0
-    ws.flora.totalInstances = total
-    ws.flora.visibleInstances = vis
-    ws.flora.culledPercent = total > 0 ? Math.round(((total - vis) / total) * 100) : 0
+    if (this._debugGroup) {
+      this._debugGroup.visible = debugEnabled
+    }
+
+    // Update grass culling stats + compute combined total across grass, crops, trees, agents
+    const gTotal = this._clumps.length
+    const gVis = showGrass ? this._visibleCount : 0
+    const gCulled = showGrass ? gTotal - gVis : 0
+    ws.flora.culling.grass = { visible: gVis, total: gTotal, culled: gCulled }
+
+    const c = ws.flora.culling
+    const combinedTotal =
+      (c.grass?.total ?? 0) +
+      (c.crops?.total ?? 0) +
+      (c.trees?.total ?? 0) +
+      (c.agents?.total ?? 0)
+    const combinedCulled =
+      (c.grass?.culled ?? 0) +
+      (c.crops?.culled ?? 0) +
+      (c.trees?.culled ?? 0) +
+      (c.agents?.culled ?? 0)
+    const combinedVis = Math.max(0, combinedTotal - combinedCulled)
+
+    ws.flora.totalInstances = combinedTotal
+    ws.flora.visibleInstances = combinedVis
+    ws.flora.culledPercent =
+      combinedTotal > 0 ? Math.round((combinedCulled / combinedTotal) * 100) : 0
   }
 
   getTelemetry() {
     const f = this.ctx?.worldState.flora
     const on = this.ctx?.worldState.toggles.horizonCulling
     if (!f) return {}
+    const c = f.culling
+    const totalCulled =
+      (c.grass?.culled ?? 0) +
+      (c.crops?.culled ?? 0) +
+      (c.trees?.culled ?? 0) +
+      (c.agents?.culled ?? 0)
     return {
-      'Horizon Cull': on ? `ON (${f.culledPercent}% culled)` : 'OFF',
-      'Grass Tufts': `${f.visibleInstances.toLocaleString()} / ${f.totalInstances.toLocaleString()}`,
-      'Habitat Zones': `${f.habitatZones} (Vineyard)`,
+      'Horizon Cull': on ? `ON · ${f.culledPercent}% (${totalCulled.toLocaleString()})` : 'OFF',
+      'Horizon Grid': `${f.horizonSectors} az × ${f.horizonSteps} steps`,
+      'Grass Tufts': `${c.grass.visible.toLocaleString()} / ${c.grass.total.toLocaleString()}`,
+      'Culled Breakdown': `G:${c.grass.culled} C:${c.crops.culled} T:${c.trees.culled} A:${c.agents.culled}`,
     }
   }
 
   dispose() {
-    for (const m of [this._grassMesh, this._treeTrunks, this._treeCanopies, this._vineyardMesh]) {
-      m?.geometry.dispose()
-      m?.material.dispose()
-    }
+    this._grassMesh?.geometry.dispose()
+    this._grassMesh?.material.dispose()
+    this._debugRing?.geometry.dispose()
+    this._debugRing?.material.dispose()
+    this._debugRays?.geometry.dispose()
+    this._debugRays?.material.dispose()
   }
 }

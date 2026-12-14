@@ -7,7 +7,15 @@ const LAYER_TOGGLES = [
   { key: 'clouds', label: 'Clouds' },
   { key: 'telemetry', label: 'Telemetry' },
   { key: 'horizonCulling', label: 'Horizon Cull' },
+  { key: 'horizonDebug', label: 'Horizon Debug' },
   { key: 'agents', label: 'Agents' },
+]
+
+export const VISION_LENSES = [
+  { id: 'daylight', label: 'Daylight', banner: '' },
+  { id: 'flir', label: 'FLIR Thermal', banner: 'FLIR // LWIR 8–14μm WHITE-HOT' },
+  { id: 'nvg', label: 'Night Vision', banner: 'NVG // GEN-III GREEN PHOSPHOR' },
+  { id: 'radar', label: 'Tactical Radar', banner: 'SAR // X-BAND TACTICAL RADAR' },
 ]
 
 const TIME_SCALES = [
@@ -29,10 +37,40 @@ export class Hud {
     this._lastUpdateMs = 0
     this._entityFilter = 'all'
     this._els = {}
+    this._viewportEl = document.getElementById('viewport')
+    this._lensOverlayEl = document.getElementById('lens-overlay')
 
     this._renderShell()
+    this._renderLensOverlay()
     this._bindInteractions()
+    this.setLens(this.kernel.worldState.visionLens || 'daylight', false)
     this.refresh(true)
+  }
+
+  _renderLensOverlay() {
+    if (!this._lensOverlayEl) return
+    this._lensOverlayEl.innerHTML = `
+      <div class="lens-scanlines"></div>
+      <div class="lens-vignette"></div>
+      <div class="lens-radar-rings"></div>
+      <div class="lens-radar-sweep"></div>
+      <div class="lens-reticle"><div class="lens-reticle-ring"></div></div>
+      <div class="lens-tag" data-lens-tag></div>
+    `
+    this._lensTagEl = this._lensOverlayEl.querySelector('[data-lens-tag]')
+  }
+
+  setLens(lensId, emit = true) {
+    const def = VISION_LENSES.find((l) => l.id === lensId) ?? VISION_LENSES[0]
+    this.kernel.worldState.visionLens = def.id
+    if (this._viewportEl) this._viewportEl.dataset.lens = def.id
+    if (this._lensOverlayEl) this._lensOverlayEl.dataset.lens = def.id
+    if (this._lensTagEl) this._lensTagEl.textContent = def.banner
+    if (emit) {
+      this.kernel.events.emit('vision:lensChanged', { lens: def.id })
+    }
+    this.refresh(true)
+    return def.id
   }
 
   _renderShell() {
@@ -107,6 +145,18 @@ export class Hud {
           </div>
 
           <div class="control-block">
+            <div class="section-title">
+              <span>Vision Lens</span>
+              <span data-el="lensLabel">Daylight</span>
+            </div>
+            <div class="lens-grid" data-el="lensSelector">
+              ${VISION_LENSES.map(
+                (l) => `<button class="btn ${l.id === 'daylight' ? 'active' : ''}" data-lens-btn="${l.id}">${l.label}</button>`,
+              ).join('')}
+            </div>
+          </div>
+
+          <div class="control-block">
             <div class="section-title"><span>Simulation Layers</span></div>
             <div class="toggle-grid" data-el="toggles">
               ${LAYER_TOGGLES.map(
@@ -156,7 +206,7 @@ export class Hud {
         </div>
 
         <div class="hud-panel controls-hint">
-          Drag: Look/Orbit · Wheel: Log Zoom (1.7m↔24Mm) · WASD/QE: Fly · 1–5: Presets · Esc: Release Lock
+          Drag: Look/Orbit · Wheel: Log Zoom (1.7m↔24Mm) · WASD/QE: Fly · 1–5: Presets · V: Vision Lens · Esc: Release
         </div>
       </footer>
     `
@@ -212,6 +262,22 @@ export class Hud {
       ws.planet.mode = 'procedural'
       ws.planet.eraDriftPlaying = !ws.planet.eraDriftPlaying
       this.refresh(true)
+    })
+
+    // Vision Lens selector + 'V' hotkey
+    this._els.lensSelector.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-lens-btn]')
+      if (!btn) return
+      this.setLens(btn.dataset.lensBtn)
+    })
+
+    window.addEventListener('keydown', (e) => {
+      if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return
+      if (e.code === 'KeyV') {
+        const idx = VISION_LENSES.findIndex((l) => l.id === ws.visionLens)
+        const next = VISION_LENSES[(idx + 1) % VISION_LENSES.length]
+        this.setLens(next.id)
+      }
     })
 
     // Layer toggles
@@ -349,6 +415,15 @@ export class Hud {
       ? '⏸ Pause Continental Drift'
       : '▶ Play Continental Drift'
     this._els.eraDriftBtn.classList.toggle('active', ws.planet.eraDriftPlaying)
+
+    // Vision Lens buttons sync
+    if (this._els.lensSelector) {
+      const activeLens = VISION_LENSES.find((l) => l.id === ws.visionLens) ?? VISION_LENSES[0]
+      if (this._els.lensLabel) this._els.lensLabel.textContent = activeLens.label
+      for (const btn of this._els.lensSelector.querySelectorAll('[data-lens-btn]')) {
+        btn.classList.toggle('active', btn.dataset.lensBtn === activeLens.id)
+      }
+    }
 
     // Layer toggles sync
     for (const btn of this._els.toggles.querySelectorAll('[data-toggle]')) {

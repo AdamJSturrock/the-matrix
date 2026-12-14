@@ -1,0 +1,42 @@
+import { plant, canopy, bush, flower, grass } from './recipe.js'
+import { crown } from '../regions.js'
+import { simple } from '../profiles.js'
+
+// prettier-ignore
+export const uk = [
+  plant(1085, 'Bay Willow', 'Salix pentandra', 'Woodland floor',
+    'wetland bog woodland riparian', 'deciduous glossy rounded',
+    'Look for a broad crown of upright branches with glossy pointed leaves and a strongly ridged mature trunk.',
+    canopy('Broadleaf',[8.964,.312,.194,.538,.817,16,7,.496,.585,.244],
+      ['lance',.249,1.392,'#3a6026','#9eaf42'],
+      ['reticulate','#73644f',1.428,.771,.446],
+      crown(.74,[.747,.963,.994,.726,.357],.145,1.153),simple(.189,'pointed',11,17))),
+  plant(1086, 'Guelder Rose', 'Viburnum opulus', 'Woodland floor',
+    'woodland hedge damp streambank', 'deciduous white flowering lobed',
+    'Compare the three-lobed leaves with flat clusters of small cream flowers surrounded by larger white marginal florets.',
+    bush([3.248,.614,14,.316,'#3c6d2c','#fffef5','bloom','lacecap',.711],{width:.469,lobes:3,depth:.417,tooth:.087},{forks:6,start:.173,twist:.549,bark:'#877264',barkType:'fine'})),
+  plant(1087, 'Ramsons', 'Allium ursinum', 'Woodland floor',
+    'woodland moist shade groundcover', 'perennial white spring edible',
+    'Inspect the broad pointed leaves arising in pairs and the loose umbels of white six-pointed stars.',
+    flower(.286,.761,'#477536','#fffefb','starGlobe',14,.14,'#bdc171',7,.552,.121,.784)),
+  plant(1088, 'Primrose', 'Primula vulgaris', 'Woodland floor',
+    'woodland shade hedge groundcover', 'perennial spring yellow rosette',
+    'Look for separate low stems with pale yellow flowers and darker centres above wrinkled basal leaves.',
+    flower(.139,.765,'#628632','#fff3ad','primrose',5,.203,'#edab19',9,.488,.157,.558)),
+  plant(1089, 'Bell Heather', 'Erica cinerea', 'Heath and meadow',
+    'heath moorland dry scrub', 'evergreen magenta bells',
+    'Trace the short upright purple flower clusters interspersed with narrow dark leaves over a spreading woody base.',
+    bush([.477,.679,17,.258,'#424f2b','#ba3486','bloom','bells',.656],simple(.091,'strap',3),{forks:6,start:.113,bellScale:1.746,bellSpike:true,bark:'#714932',barkType:'fine',twist:.573})),
+  plant(1090, 'Common Rock Rose', 'Helianthemum nummularium', 'Heath and meadow',
+    'limestone grassland rocky scrub', 'evergreen yellow flowering creeping',
+    'Compare the prostrate stems, small paired oval leaves and open five-petalled yellow flowers.',
+    bush([.287,.754,13,.267,'#5d7346','#ffdb14','bloom','single',.491],simple(.209,'ellipse',6),{architecture:'prostrate',forks:4,flowerScale:1.336,twist:.62,bark:'#876444',barkType:'scaly'})),
+  plant(1091, 'Meadow Buttercup', 'Ranunculus acris', 'Heath and meadow',
+    'grassland meadow pasture', 'perennial yellow divided',
+    'Check the long slender stems, deeply divided leaves and glossy five-petalled yellow cups.',
+    flower(.534,.539,'#527428','#ffdd11','buttercup',5,.058,'#e5a01b',12,.153,.03,.859)),
+  plant(1092, 'Sweet Vernal Grass', 'Anthoxanthum odoratum', 'Heath and meadow',
+    'grassland meadow pasture', 'perennial tufted golden',
+    'Compare the compact tuft, narrow arching blades and short golden spikes on fine, upright stems.',
+    grass(.486,.441,'#729146','#b69d48','spike',289,.0071,.565,.116,21,.157)),
+]

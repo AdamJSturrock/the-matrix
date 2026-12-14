@@ -109,8 +109,12 @@ export class SimulationKernel {
         clouds: true,
         telemetry: true,
         horizonCulling: true,
+        horizonDebug: false,
         agents: true,
       },
+
+      // Active God's-Eye optical/sensor vision lens ('daylight' | 'flir' | 'nvg' | 'radar')
+      visionLens: 'daylight',
 
       // Planet configuration shared across subsystems
       planet: {
@@ -148,6 +152,16 @@ export class SimulationKernel {
         visibleInstances: 0,
         culledPercent: 0,
         habitatZones: 0,
+        horizonVersion: 0,
+        horizonSectors: 180,
+        horizonSteps: 48,
+        isHorizonOccluded: () => false,
+        culling: {
+          grass: { visible: 0, total: 0, culled: 0 },
+          crops: { visible: 0, total: 0, culled: 0 },
+          trees: { visible: 0, total: 0, culled: 0 },
+          agents: { visible: 0, total: 0, culled: 0 },
+        },
       },
       telemetry: {
         entities: [],

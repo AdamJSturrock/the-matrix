@@ -258,60 +258,93 @@ export class CrowdSim extends Subsystem {
     this._birdMesh.visible = visible
     this._herdMesh.visible = visible
     this._walkerMesh.visible = visible
-    if (!visible) return
+    const totalAgents = this._birds.length + this._herd.length + this._walkers.length
+    if (!visible) {
+      worldState.flora.culling.agents = { visible: 0, total: totalAgents, culled: 0 }
+      return
+    }
 
     const t = worldState.realElapsedSec
     const sampleH = worldState.planet.sampleLocalHeight
+    const cullOn = Boolean(worldState.toggles.horizonCulling)
+    const isOccluded = worldState.flora.isHorizonOccluded
+    let visibleAgents = 0
 
-    // Update bird matrices with subtle wing-beat scale pulse
+    // Update bird matrices with subtle wing-beat scale pulse + horizon culling
     for (let i = 0; i < this._birds.length; i++) {
       const b = this._birds[i]
-      const yaw = Math.atan2(b.vx, b.vz)
-      const pitch = -Math.atan2(b.vy, Math.hypot(b.vx, b.vz) || 1)
-      const flap = 0.65 + 0.35 * Math.sin(t * 11 + b.phase)
-      this._dummy.position.set(b.x, b.y, b.z)
-      this._dummy.rotation.set(pitch, yaw, 0)
-      this._dummy.scale.set(1.0, flap, 1.0)
+      if (cullOn && isOccluded(b.x, b.z, b.y + 1.2)) {
+        this._dummy.position.set(b.x, b.y - 20, b.z)
+        this._dummy.scale.set(0, 0, 0)
+      } else {
+        visibleAgents++
+        const yaw = Math.atan2(b.vx, b.vz)
+        const pitch = -Math.atan2(b.vy, Math.hypot(b.vx, b.vz) || 1)
+        const flap = 0.65 + 0.35 * Math.sin(t * 11 + b.phase)
+        this._dummy.position.set(b.x, b.y, b.z)
+        this._dummy.rotation.set(pitch, yaw, 0)
+        this._dummy.scale.set(1.0, flap, 1.0)
+      }
       this._dummy.updateMatrix()
       this._birdMesh.setMatrixAt(i, this._dummy.matrix)
     }
     this._birdMesh.instanceMatrix.needsUpdate = true
 
-    // Update wildlife herd matrices
+    // Update wildlife herd matrices + horizon culling
     for (let i = 0; i < this._herd.length; i++) {
       const h = this._herd[i]
       const y = sampleH(h.x, h.z)
-      const stride = Math.abs(Math.sin(t * 4.5 + h.phase)) * 0.14
-      this._dummy.position.set(h.x, y + stride, h.z)
-      this._dummy.rotation.set(0, Math.atan2(h.vx, h.vz), 0)
-      this._dummy.scale.setScalar(1.0)
+      if (cullOn && isOccluded(h.x, h.z, y + 1.8)) {
+        this._dummy.position.set(h.x, y - 10, h.z)
+        this._dummy.scale.set(0, 0, 0)
+      } else {
+        visibleAgents++
+        const stride = Math.abs(Math.sin(t * 4.5 + h.phase)) * 0.14
+        this._dummy.position.set(h.x, y + stride, h.z)
+        this._dummy.rotation.set(0, Math.atan2(h.vx, h.vz), 0)
+        this._dummy.scale.setScalar(1.0)
+      }
       this._dummy.updateMatrix()
       this._herdMesh.setMatrixAt(i, this._dummy.matrix)
     }
     this._herdMesh.instanceMatrix.needsUpdate = true
 
-    // Update walking human agent matrices
+    // Update walking human agent matrices + horizon culling
     for (let i = 0; i < this._walkers.length; i++) {
       const w = this._walkers[i]
       const y = sampleH(w.x, w.z)
-      const bob = Math.abs(Math.sin(t * 6.2 + w.phase)) * 0.08
-      this._dummy.position.set(w.x, y + bob, w.z)
-      this._dummy.rotation.set(0, Math.atan2(w.goalX - w.x, w.goalZ - w.z), 0)
-      this._dummy.scale.setScalar(1.0)
+      if (cullOn && isOccluded(w.x, w.z, y + 2.0)) {
+        this._dummy.position.set(w.x, y - 10, w.z)
+        this._dummy.scale.set(0, 0, 0)
+      } else {
+        visibleAgents++
+        const bob = Math.abs(Math.sin(t * 6.2 + w.phase)) * 0.08
+        this._dummy.position.set(w.x, y + bob, w.z)
+        this._dummy.rotation.set(0, Math.atan2(w.goalX - w.x, w.goalZ - w.z), 0)
+        this._dummy.scale.setScalar(1.0)
+      }
       this._dummy.updateMatrix()
       this._walkerMesh.setMatrixAt(i, this._dummy.matrix)
     }
     this._walkerMesh.instanceMatrix.needsUpdate = true
+
+    worldState.flora.culling.agents = {
+      visible: visibleAgents,
+      total: totalAgents,
+      culled: totalAgents - visibleAgents,
+    }
   }
 
   getTelemetry() {
     const a = this.ctx?.worldState.agents
     const on = this.ctx?.worldState.toggles.agents
+    const ac = this.ctx?.worldState.flora.culling.agents
     if (!a) return {}
     return {
       Status: on ? 'Active' : 'Paused',
       'Bird Boids': `${a.birds} flocking`,
       'Herd / Humans': `${a.herd} wildlife · ${a.walkers} agents`,
+      'Horizon Culled': ac ? `${ac.culled} / ${ac.total}` : '0',
     }
   }
 

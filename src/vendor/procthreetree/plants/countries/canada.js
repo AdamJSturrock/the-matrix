@@ -1,0 +1,42 @@
+import { plant, canopy, bush, flower, grass } from './recipe.js'
+import { crown } from '../regions.js'
+import { simple, pinnate } from '../profiles.js'
+
+// prettier-ignore
+export const canada = [
+  plant(1019, 'Boreal Bunchberry', 'Cornus canadensis', 'Boreal forest',
+    'boreal forest shade groundcover', 'perennial white whorl',
+    'Look for a carpet of six-leaf whorls with four white bracts surrounding the small centre.',
+    flower(.174,.785,'#38652a','#fffef4','bunchberry',4,.132,'#9a9b5b',9,.268,.102,.729)),
+  plant(1020, 'Canada Mayflower', 'Maianthemum canadense', 'Boreal forest',
+    'moist forest shade boreal', 'perennial white paired',
+    'Check the two broad, staggered leaves below a short stalk of white star-like flowers.',
+    flower(.205,.673,'#568032','#fffef0','mayflower',12,.031,'#ffe290',6,.311,.129,.614)),
+  plant(1021, 'American Mountain Ash', 'Sorbus americana', 'Boreal forest',
+    'montane boreal forest edge', 'deciduous compound rounded',
+    'Compare the open crown, slender mottled branches and pinnate leaves with tapered toothed leaflets.',
+    canopy('Broadleaf',[7.96,.195,.224,.43,.656,19,7,.487,.634,.247],
+      ['compound',.338,1.18,'#42672c','#96ad4f'],
+      ['fine','#78716a',.91,.84,.41],
+      crown(.725,[.756,.98,.984,.816,.342],.138,1.03),{...pinnate(.335,6),tooth:.118,leafletWidth:.147})),
+  plant(1022, 'Saskatoon Serviceberry', 'Amelanchier alnifolia', 'Boreal forest',
+    'prairie woodland riparian edge', 'deciduous white flowering thicket',
+    'Compare the multiple ascending stems and white flower sprays against the rounded, toothed foliage.',
+    bush([2.541,.572,13,.272,'#436c38','#fff7e9','bloom','flat',.84],simple(.4,'obovate',8,9),{forks:6,twist:.586,barkType:'fine',bark:'#745745',start:.19})),
+  plant(1023, 'Northern Sweetgrass', 'Anthoxanthum nitens', 'Prairies and tundra',
+    'prairie moist meadow wetland', 'perennial golden open',
+    'Check the satin green blades and loose amber panicles on slender vertical stems.',
+    grass(.541,.504,'#648734','#bda267','fine',268,.0098,.796,.156,16,.227)),
+  plant(1024, 'Prairie Crocus', 'Pulsatilla nuttalliana', 'Prairies and tundra',
+    'prairie grassland meadow', 'spring purple perennial divided',
+    'Compare the six pale violet segments around the yellow centre and the low cut foliage.',
+    flower(.214,.648,'#6a734b','#a88ad5','pasque',6,.177,'#ffb924',5,.262,.043,.718)),
+  plant(1025, 'Dwarf Labrador Tea', 'Rhododendron tomentosum', 'Prairies and tundra',
+    'boreal tundra wetland bog', 'evergreen white flowering narrow',
+    'Look for the rounded white clusters above thin leaves and the rusty young stems.',
+    bush([.647,.699,19,.31,'#48592d','#fffaf0','bloom','globe',.589],simple(.086,'oblong',6,0,.084),{forks:5,bark:'#975b35',twist:.56})),
+  plant(1026, 'White Arctic Heather', 'Cassiope tetragona', 'Prairies and tundra',
+    'tundra alpine rocky', 'evergreen white bells low',
+    'Inspect the close mat of short leafy stems under small white hanging bells.',
+    bush([.213,.792,19,.332,'#4c6030','#fffce3','bloom','bells',.533],simple(.118,'strap',3),{forks:4,bellScale:1.86,architecture:'cushion',twist:.526,bark:'#7c5f47',start:.078})),
+]

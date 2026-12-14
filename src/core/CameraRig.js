@@ -283,6 +283,56 @@ export class CameraRig {
     }
   }
 
+  /**
+   * Programmatic camera flight for scripting / MCP control.
+   * Accepts a preset name (`street`, `valley`, `sky`, `leo`, `orbit`), geodetic coordinates
+   * (`latDeg`, `lonDeg`, `altitude`), or anchor-local meters (`localX`, `localZ`, `altitude`).
+   */
+  flyTo(target = {}) {
+    if (typeof target === 'string') {
+      this.applyPreset(target)
+      return
+    }
+    if (target.preset) {
+      this.applyPreset(target.preset, Boolean(target.immediate))
+      return
+    }
+
+    this.setRideAlong(null, false)
+    this.activePreset = 'custom'
+
+    let latDeg = target.latDeg ?? this.targetLatDeg
+    let lonDeg = target.lonDeg ?? this.targetLonDeg
+    let altitude = target.altitude ?? this.targetAltitude
+
+    if (target.localX !== undefined || target.localZ !== undefined) {
+      const lx = target.localX ?? 0
+      const lz = target.localZ ?? 0
+      const groundH = target.aboveTerrain
+        ? Math.max(0, this.kernel.worldState.planet.sampleLocalHeight(lx, lz))
+        : 0
+      altitude = groundH + (target.altitude ?? 80)
+      const ecef = this.anchorFrame.localMetersToECEF(lx, altitude, lz)
+      const geo = ecefToLatLonAlt(ecef)
+      latDeg = geo.latDeg
+      lonDeg = geo.lonDeg
+    }
+
+    this.targetLatDeg = clamp(latDeg, -85, 85)
+    this.targetLonDeg = ((lonDeg + 540) % 360) - 180
+    this.targetAltitude = clamp(altitude, 1.2, 24_000_000)
+    if (target.yaw !== undefined) this.targetYaw = target.yaw
+    if (target.pitch !== undefined) this.targetPitch = clamp(target.pitch, -1.5, 1.35)
+
+    if (target.immediate) {
+      this.latDeg = this.targetLatDeg
+      this.lonDeg = this.targetLonDeg
+      this.altitude = this.targetAltitude
+      this.yaw = this.targetYaw
+      this.pitch = this.targetPitch
+    }
+  }
+
   update(dt) {
     const ws = this.kernel.worldState
 
