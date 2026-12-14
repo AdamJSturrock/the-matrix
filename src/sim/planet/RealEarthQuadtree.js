@@ -22,6 +22,11 @@ import {
   vec4,
 } from 'three/tsl'
 import { DEG2RAD, R_EARTH, clamp as clampJS, ecefToLatLonAlt, latLonAltToECEF } from '../../core/constants.js'
+import {
+  computeDemUvTransform,
+  encodeBathyTexture,
+  evaluateOceanWaterTSL,
+} from './oceanWaterTSL.js'
 
 const MAX_MERC_LAT = 85.05112878
 const MAX_DEM_ZOOM = 14
@@ -226,6 +231,10 @@ export class RealEarthQuadtree {
     this._uCamAlt = uniform(140)
     this._uTime = uniform(0)
     this._uCamOffsetMod = uniform(new THREE.Vector3(0, 0, 0))
+    this._uWindVec = uniform(new THREE.Vector2(5.9, 2.7))
+    this._uWindSpeed = uniform(6.5)
+
+    this.demVersion = 0
 
     this._tiles = new Map() // key `${z}/${x}/${y}` -> TileRecord
     this._fetchQueue = []
@@ -237,6 +246,24 @@ export class RealEarthQuadtree {
     const blackPx = new Uint8Array([0, 0, 0, 255])
     this._blackTex = new THREE.DataTexture(blackPx, 1, 1)
     this._blackTex.needsUpdate = true
+
+    // Shared 1x1 dry-land fallback bathymetry texture when a tile has no DEM yet
+    const dryBathyPx = new Uint8Array([0, 0, 0, 0])
+    this._defaultBathyTex = new THREE.DataTexture(
+      dryBathyPx,
+      1,
+      1,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType,
+    )
+    this._defaultBathyTex.minFilter = THREE.LinearFilter
+    this._defaultBathyTex.magFilter = THREE.LinearFilter
+    this._defaultBathyTex.wrapS = THREE.ClampToEdgeWrapping
+    this._defaultBathyTex.wrapT = THREE.ClampToEdgeWrapping
+    this._defaultBathyTex.flipY = true
+    this._defaultBathyTex.generateMipmaps = false
+    this._defaultBathyTex.colorSpace = THREE.NoColorSpace
+    this._defaultBathyTex.needsUpdate = true
 
     this._polarCaps = this._buildPolarCaps()
 
@@ -266,6 +293,7 @@ export class RealEarthQuadtree {
     })
 
     const vUnitDir = varying(attribute('aUnitDir', 'vec3'))
+    const vNormal = varying(attribute('normal', 'vec3'))
     const vHemisphere = varying(attribute('aHemisphere', 'float'))
     const vSeamT = varying(attribute('aSeamT', 'float'))
     const vPoleT = varying(attribute('aPoleT', 'float'))
@@ -340,21 +368,23 @@ export class RealEarthQuadtree {
       const skyFill = baseRgb.mul(dayLit.mul(0.36))
       const nightAmbient = mix(vec3(0.004, 0.008, 0.018), baseRgb.mul(0.024), float(0.45)).mul(nightMask)
 
-      // Exact curved twilight terminator band matching Earth tiles from LEO & Orbit + warm polar dusk
+      // Softened natural curved twilight terminator band matching Earth tiles from LEO & Orbit + warm polar dusk
       const spaceVis = smoothstep(18000.0, 95000.0, this._uCamAlt)
-      const twiBand = pow(clamp(float(1.0).sub(ndl.sub(0.02).abs().div(0.16)), 0.0, 1.0), 2.2)
-      const twiGlow = vec3(0.92, 0.34, 0.1).mul(twiBand).mul(spaceVis).mul(0.24)
-      const polarDusk = vec3(0.86, 0.44, 0.22).mul(twiBand).mul(baseRgb).mul(0.14)
+      const twiBand = pow(clamp(float(1.0).sub(ndl.sub(0.02).abs().div(0.26)), 0.0, 1.0), 1.65)
+      const twiGlow = vec3(0.92, 0.34, 0.1).mul(twiBand).mul(spaceVis).mul(0.11)
+      const polarDusk = vec3(0.86, 0.44, 0.22).mul(twiBand).mul(baseRgb).mul(0.10)
 
-      // Sunlit ocean Fresnel sky reflection & specular glint on Arctic open-water leads
+      // Sunlit ocean Fresnel sky reflection & specular glint on Arctic open-water leads (true spherical normal)
       const viewDir = normalize(positionWorld.negate())
       const sunScene = normalize(this._uSunDirScene)
-      const upDot = max(float(0.0), dot(viewDir, vec3(0.0, 1.0, 0.0)))
-      const fresnel = pow(clamp(float(1.0).sub(upDot), 0.0, 1.0), 3.2)
-      const skyRefl = vec3(0.28, 0.56, 0.88).mul(fresnel).mul(0.24).mul(isOpenOcean).mul(dayLit)
+      const nCap = normalize(vNormal)
+      const upDot = max(float(0.0), dot(viewDir, nCap))
+      const fresnel = float(0.02).add(float(0.98).mul(pow(clamp(float(1.0).sub(upDot), 0.0, 1.0), 5.0)))
+      const skyRefl = vec3(0.26, 0.54, 0.88).mul(fresnel).mul(0.42).mul(isOpenOcean).mul(dayLit)
 
-      const sDot = max(float(0.0), dot(viewDir, sunScene.negate()))
-      const sunGlint = vec3(1.0, 0.94, 0.82).mul(pow(sDot, 42.0).mul(0.24)).mul(isOpenOcean).mul(dayLit)
+      const halfCap = normalize(sunScene.add(viewDir))
+      const sDot = max(float(0.0), dot(nCap, halfCap))
+      const sunGlint = vec3(1.0, 0.94, 0.82).mul(pow(sDot, 48.0).mul(0.22)).mul(isOpenOcean).mul(dayLit)
 
       return skyFill.add(nightAmbient).add(twiGlow).add(polarDusk).add(skyRefl).add(sunGlint)
     })()
@@ -458,7 +488,7 @@ export class RealEarthQuadtree {
     return caps
   }
 
-  _createTileMaterial(satTex, nightTex = null) {
+  _createTileMaterial(satTex, nightTex = null, bathyTex = null, demUvTransform = null) {
     const mat = new THREE.MeshStandardNodeMaterial({
       roughness: 0.86,
       metalness: 0.04,
@@ -467,85 +497,90 @@ export class RealEarthQuadtree {
 
     const vUnitDir = varying(attribute('aUnitDir', 'vec3'))
     const vElev = varying(attribute('aElev', 'float'))
+    const vNormal = varying(attribute('normal', 'vec3'))
     const vUv = varying(uv())
     const activeNightTex = nightTex || this._blackTex
+    const activeBathyTex = bathyTex || this._defaultBathyTex
+    const uDemUvTransform = uniform(demUvTransform || new THREE.Vector4(0, 0, 1, 1))
+
+    const bathyUv = vUv.mul(uDemUvTransform.zw).add(uDemUvTransform.xy)
+    const satRgb = texture(satTex, vUv).rgb
+    const bathySample = texture(activeBathyTex, bathyUv)
+    const camDist = positionWorld.length()
+    const wPos = positionWorld.add(this._uCamOffsetMod)
+    const uDir = normalize(vUnitDir)
+    const nWorld = normalize(vNormal)
+    const viewDir = normalize(positionWorld.negate())
+    const sunDirECEF = normalize(this._uSunDirECEF)
+    const sunDirScene = normalize(this._uSunDirScene)
+
+    // Unified single-draw-call WebGPU TSL ocean water VFX (zero z-fighting, 256x256 pixel coastlines!)
+    const ocean = evaluateOceanWaterTSL({
+      satRgb,
+      bathySample,
+      uDir,
+      nWorld,
+      viewDir,
+      sunDirECEF,
+      sunDirScene,
+      wPos,
+      camDist,
+      camAlt: this._uCamAlt,
+      time: this._uTime,
+      windVec: this._uWindVec,
+      windSpeed: this._uWindSpeed,
+      tideMeters: this._uTideMeters,
+      waterVisible: this._uWaterVisible,
+    })
 
     mat.colorNode = Fn(() => {
-      const satRgb = texture(satTex, vUv).rgb
-      const elev = vElev
-
-      // Real bathymetry visualization when Water is toggled OFF (exposes Mid-Atlantic Ridge, Mariana Trench & shelves!)
-      const isSubmerged = smoothstep(0.0, -3.5, elev)
-      const tAbyss = smoothstep(-5800.0, -1800.0, elev)
-      const tShelf = smoothstep(-850.0, -10.0, elev)
+      // Real 256x256 bathymetry visualization when Water is toggled OFF (exposes Mid-Atlantic Ridge, Mariana Trench & shelves!)
+      const bathyDepthM = max(bathySample.r.mul(400.0), bathySample.g.mul(5500.0))
+      const isSubmerged = max(bathySample.b, smoothstep(0.0, -3.5, vElev))
+      const tAbyss = smoothstep(5800.0, 1800.0, bathyDepthM)
+      const tShelf = smoothstep(850.0, 10.0, bathyDepthM)
       const bathyCol = mix(
         mix(vec3(0.045, 0.065, 0.12), vec3(0.24, 0.22, 0.19), tAbyss),
         vec3(0.46, 0.42, 0.34),
         tShelf,
       )
       const dryReveal = float(1.0).sub(this._uWaterVisible).mul(isSubmerged)
-      const baseRgb = mix(satRgb, bathyCol, dryReveal)
+      const baseLandRgb = mix(satRgb, bathyCol, dryReveal)
 
       // GPU Procedural Micro-PBR Surface Detail (blended smoothly as camDist < 750 m -> ±9% crisp land micro-contrast!)
-      const camDist = positionWorld.length()
-      const wPos = positionWorld.add(this._uCamOffsetMod)
       const micro = sampleMicroDetail(wPos, camDist)
-      const isSea = smoothstep(0.6, -2.5, elev).mul(this._uWaterVisible)
-      const isLand = float(1.0).sub(isSea)
-      const albedoMod = float(1.0).add(clamp(micro.mul(0.24), -0.09, 0.09).mul(isLand))
-      return baseRgb.mul(albedoMod)
+      const albedoMod = float(1.0).add(clamp(micro.mul(0.24), -0.09, 0.09))
+      const landColor = baseLandRgb.mul(albedoMod)
+      return mix(landColor, ocean.color, ocean.waterMask)
     })()
 
     mat.roughnessNode = Fn(() => {
-      const isSea = smoothstep(1.0, -2.5, vElev).mul(this._uWaterVisible)
-      const camDist = positionWorld.length()
-      const wPos = positionWorld.add(this._uCamOffsetMod)
       const micro = sampleMicroDetail(wPos, camDist)
       const landRough = clamp(float(0.85).sub(micro.mul(0.34)), 0.62, 0.98)
-      return mix(landRough, float(0.24), isSea)
+      return mix(landRough, ocean.roughness, ocean.waterMask)
     })()
 
-    // Daylight sky fill + REAL NASA GIBS VIIRS Night Lights + solar terminator glow + ocean glint
+    // Daylight sky fill + REAL NASA GIBS VIIRS Night Lights + soft solar terminator + physical ocean reflection/glint
     // (ZERO opaque distance fog — pure Google Earth razor-sharp clarity!)
     mat.emissiveNode = Fn(() => {
-      const uDir = normalize(vUnitDir)
-      const sunDir = normalize(this._uSunDirECEF)
-      const ndl = dot(uDir, sunDir)
+      const ndl = dot(uDir, sunDirECEF)
       const dayLit = smoothstep(-0.14, 0.28, ndl)
       const nightMask = smoothstep(0.08, -0.14, ndl)
-      const satRgb = texture(satTex, vUv).rgb
 
       // Clean balanced Google-Earth skylight so sunlit satellite imagery is vivid & never crushed black
-      const skyFill = satRgb.mul(dayLit.mul(0.36).add(0.025))
+      const landSkyFill = satRgb.mul(dayLit.mul(0.36).add(0.025))
 
       // REAL NASA VIIRS Black Marble city lights on Earth's night side!
       const viirsSample = texture(activeNightTex, vUv).rgb
       const viirsLuma = dot(viirsSample, vec3(0.3, 0.59, 0.11))
       const cityGlow = vec3(1.0, 0.76, 0.4).mul(pow(viirsLuma, 0.78)).mul(nightMask).mul(2.35)
 
-      // Subtle fiery sunset twilight band along Earth's curved terminator from LEO & Orbit
+      // Softened natural ISS-style twilight terminator band along Earth's curved horizon from LEO & Orbit
       const spaceVis = smoothstep(18000.0, 95000.0, this._uCamAlt)
-      const twiBand = pow(clamp(float(1.0).sub(ndl.sub(0.02).abs().div(0.16)), 0.0, 1.0), 2.2)
-      const twiGlow = vec3(0.92, 0.34, 0.1).mul(twiBand).mul(spaceVis).mul(0.24)
+      const twiBand = pow(clamp(float(1.0).sub(ndl.sub(0.02).abs().div(0.26)), 0.0, 1.0), 1.65)
+      const twiGlow = vec3(0.92, 0.34, 0.1).mul(twiBand).mul(spaceVis).mul(0.11)
 
-      // Distance-attenuated sunlit ocean Fresnel sky reflection + sparkling specular sun path!
-      const isSea = smoothstep(0.4, -2.2, vElev).mul(this._uWaterVisible)
-      const viewDir = normalize(positionWorld.negate())
-      const sunScene = normalize(this._uSunDirScene)
-      const reflVec = normalize(sunScene.add(viewDir))
-      const upDot = max(float(0.0), dot(viewDir, vec3(0.0, 1.0, 0.0)))
-      const fresnel = pow(clamp(float(1.0).sub(upDot), 0.0, 1.0), 3.2)
-      const skyRefl = vec3(0.28, 0.56, 0.88).mul(fresnel).mul(0.24).mul(isSea).mul(dayLit)
-
-      const specHalf = max(float(0.0), dot(vec3(0.0, 1.0, 0.0), reflVec))
-      const sDot = max(float(0.0), dot(viewDir, sunScene.negate()))
-      const lowAltWave = float(1.0).sub(smoothstep(12_000.0, 90_000.0, this._uCamAlt))
-      const sunGlint = vec3(1.0, 0.94, 0.82)
-        .mul(pow(sDot, 42.0).mul(0.26).add(pow(specHalf, 64.0).mul(0.32).mul(lowAltWave)))
-        .mul(isSea)
-        .mul(dayLit)
-
-      return skyFill.add(cityGlow).add(twiGlow).add(skyRefl).add(sunGlint)
+      return mix(landSkyFill, ocean.emissive, ocean.waterMask).add(cityGlow).add(twiGlow)
     })()
 
     return mat
@@ -733,6 +768,8 @@ export class RealEarthQuadtree {
       priority,
       lastUsedFrame: this._frameCounter,
       dem: null,
+      bathyTex: null,
+      ownsBathyTex: false,
       satTex: null,
       nightTex: null,
       mat: null,
@@ -773,7 +810,8 @@ export class RealEarthQuadtree {
     const demShift = z - demZ
     const demX = tx >> demShift
     const demY = ty >> demShift
-    const cachedParentDem = demShift > 0 ? this._tiles.get(`${demZ}/${demX}/${demY}`)?.dem ?? null : null
+    const parentKey = demShift > 0 ? `${demZ}/${demX}/${demY}` : null
+    const cachedParentDem = parentKey ? this._tiles.get(parentKey)?.dem ?? null : null
     const demUrl = cachedParentDem
       ? null
       : `https://elevation-tiles-prod.s3.amazonaws.com/terrarium/${demZ}/${demX}/${demY}.png`
@@ -806,12 +844,14 @@ export class RealEarthQuadtree {
       const satBitmap = await createImageBitmap(satBlob)
 
       let dem = cachedParentDem
+      let demDecodedFresh = false
       if (!dem && demRes && demRes.ok) {
         try {
           const demBlob = await demRes.blob()
           const demBitmap = await createImageBitmap(demBlob)
           dem = decodeTerrariumBitmap(demBitmap)
           demBitmap.close?.()
+          demDecodedFresh = true
         } catch {
           dem = null
         }
@@ -859,10 +899,34 @@ export class RealEarthQuadtree {
       satTex.anisotropy = 16
       satTex.needsUpdate = true
 
+      let bathyTex = null
+      let ownsBathyTex = false
+      let demUvTransform = new THREE.Vector4(0, 0, 1, 1)
+      if (dem) {
+        demUvTransform = computeDemUvTransform(z, tx, ty, MAX_DEM_ZOOM)
+        const liveParentRec = parentKey ? this._tiles.get(parentKey) : null
+        if (
+          demShift > 0 &&
+          liveParentRec &&
+          liveParentRec.bathyTex &&
+          liveParentRec.bathyTex !== this._defaultBathyTex &&
+          !liveParentRec.bathyTex.userData?.disposed
+        ) {
+          bathyTex = liveParentRec.bathyTex
+          bathyTex.userData.refCount = (bathyTex.userData.refCount || 1) + 1
+          ownsBathyTex = false
+        } else {
+          bathyTex = encodeBathyTexture(dem)
+          bathyTex.userData.refCount = 1
+          bathyTex.userData.disposed = false
+          ownsBathyTex = true
+        }
+      }
+
       const waterOn = this._lastWaterState
       const tideM = this._uTideMeters.value
       const { geo, centerECEF } = this._buildTileGeometry(z, tx, ty, dem, waterOn, tideM)
-      const mat = this._createTileMaterial(satTex, nightTex)
+      const mat = this._createTileMaterial(satTex, nightTex, bathyTex, demUvTransform)
       const mesh = new THREE.Mesh(geo, mat)
       mesh.frustumCulled = false
       mesh.receiveShadow = z >= 13
@@ -870,6 +934,8 @@ export class RealEarthQuadtree {
       this.group.add(mesh)
 
       rec.dem = dem
+      rec.bathyTex = bathyTex
+      rec.ownsBathyTex = ownsBathyTex
       rec.satTex = satTex
       rec.nightTex = nightTex
       rec.mat = mat
@@ -877,6 +943,9 @@ export class RealEarthQuadtree {
       rec.centerECEF = centerECEF
       rec.waterBuilt = waterOn
       rec.status = 'ready'
+      if (demDecodedFresh && z >= 10) {
+        this.demVersion++
+      }
     } catch {
       rec.status = 'failed'
     } finally {
@@ -885,10 +954,10 @@ export class RealEarthQuadtree {
   }
 
   /**
-   * Sample real streamed Earth elevation (meters above sea level) at ANY (latDeg, lonDeg)
+   * Sample real streamed Earth elevation (meters above sea level) + true DEM zoom at ANY (latDeg, lonDeg)
    * using the highest-resolution loaded Terrarium DEM tile covering that point!
    */
-  sampleRealElevation(latDeg, lonDeg) {
+  sampleRealElevationWithZoom(latDeg, lonDeg) {
     for (let z = this.maxZoom; z >= this.minZoom; z--) {
       const { fx, fy } = latLonToTileFrac(latDeg, lonDeg, z)
       const n = 1 << z
@@ -898,10 +967,14 @@ export class RealEarthQuadtree {
       if (rec && rec.status === 'ready' && rec.dem) {
         const u = fx - Math.floor(fx)
         const v = fy - Math.floor(fy)
-        return sampleTileDem(rec.dem, z, tx, ty, u, v)
+        return { elev: sampleTileDem(rec.dem, z, tx, ty, u, v), zoom: Math.min(z, MAX_DEM_ZOOM) }
       }
     }
-    return 0
+    return { elev: 0, zoom: 0 }
+  }
+
+  sampleRealElevation(latDeg, lonDeg) {
+    return this.sampleRealElevationWithZoom(latDeg, lonDeg).elev
   }
 
   _disposeTile(rec) {
@@ -918,6 +991,23 @@ export class RealEarthQuadtree {
       rec.nightTex.image?.close?.()
       rec.nightTex.dispose()
     }
+    if (rec.bathyTex && rec.bathyTex !== this._defaultBathyTex) {
+      const ud = rec.bathyTex.userData || (rec.bathyTex.userData = {})
+      ud.refCount = Math.max(0, (ud.refCount || 1) - 1)
+      if (rec.ownsBathyTex) {
+        if (ud.refCount === 0 && !ud.disposed) {
+          ud.disposed = true
+          rec.bathyTex.dispose()
+        } else {
+          ud.ownerEvicted = true
+        }
+      } else if (ud.ownerEvicted && ud.refCount === 0 && !ud.disposed) {
+        ud.disposed = true
+        rec.bathyTex.dispose()
+      }
+    }
+    rec.bathyTex = null
+    rec.ownsBathyTex = false
   }
 
   _evictStaleTiles() {
@@ -949,6 +1039,15 @@ export class RealEarthQuadtree {
     this._uTideMeters.value = tideM
     this._uCamAlt.value = worldState.camera.altitude
     this._uTime.value = worldState.realElapsedSec
+
+    const wv = worldState.weather?.windVector
+    if (wv && Number.isFinite(wv.x) && Number.isFinite(wv.z)) {
+      this._uWindVec.value.set(wv.x, wv.z)
+    }
+    const ws = worldState.weather?.windSpeedMs
+    if (Number.isFinite(ws)) {
+      this._uWindSpeed.value = ws
+    }
 
     const s = worldState.astronomy.sunDirECEF
     this._uSunDirECEF.value.set(s.x, s.y, s.z).normalize()
@@ -1194,6 +1293,7 @@ export class RealEarthQuadtree {
     }
     this._polarMat?.dispose()
     this._blackTex?.dispose()
+    this._defaultBathyTex?.dispose()
     this.parent.remove(this.group)
   }
 }

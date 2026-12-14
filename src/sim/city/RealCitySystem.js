@@ -1,6 +1,7 @@
 import * as THREE from 'three/webgpu'
 import {
   Fn,
+  If,
   abs,
   attribute,
   cameraPosition,
@@ -11,10 +12,12 @@ import {
   float,
   floor,
   fract,
+  length,
   max,
   mix,
   normalLocal,
   normalWorld,
+  normalWorldGeometry,
   normalize,
   positionWorld,
   pow,
@@ -30,11 +33,27 @@ import { VectorTile, classifyRings } from '@mapbox/vector-tile'
 import { Earcut } from 'three/src/extras/Earcut.js'
 import { Subsystem } from '../../core/Subsystem.js'
 import { DEG2RAD, R_EARTH, TAU, clamp as clampJS, latLonAltToECEF } from '../../core/constants.js'
+import {
+  CITY_FACADE_CONSTANTS,
+  evalCrownGlassNormalTSL,
+  evalInteriorRoomTSL,
+  evalMasonryWeatheringTSL,
+} from './cityFacadeTSL.js'
 
 const CITY_ZOOM = 14
 const MAX_MERC_LAT = 85.05112878
 const MAX_VERTS_PER_MESH = 60_000
 const MAX_TREES_PER_TILE = 350
+const MAX_PROC_TREES_PER_TILE = 180
+const MAX_PARK_SITES_PER_TILE = 180
+const ROAD_SUBDIV_METERS = 18.0
+const DEM_PROBE_UVS = [
+  [0.5, 0.5],
+  [0.2, 0.2],
+  [0.8, 0.2],
+  [0.2, 0.8],
+  [0.8, 0.8],
+]
 const TILE_TEMPLATE =
   /^https:\/\/tiles\.openfreemap\.org\/planet\/[a-z0-9_-]+\/\{z\}\/\{x\}\/\{y\}\.pbf$/i
 
@@ -56,6 +75,7 @@ const ROAD_TIERS = {
 
 const LANDCOVER_TREE_CLASSES = new Set(['wood', 'forest', 'grass'])
 const LANDCOVER_TREE_SUBCLASSES = new Set(['park', 'wood', 'forest', 'garden'])
+const NATURAL_TREE_CLASSES = new Set(['wood', 'forest', 'scrub', 'heath', 'grassland', 'meadow', 'park', 'garden'])
 
 const GLASS_PALETTE = [
   [0.14, 0.24, 0.38], // Deep steel-blue glass
@@ -218,10 +238,15 @@ export class RealCitySystem extends Subsystem {
     this._maxConcurrent = 3
     this._queue = []
     this._frameCounter = 0
+    this._lastActiveSiteKey = ''
+    this._siteRevisionCounter = 0
 
     this._uSunDirECEF = uniform(new THREE.Vector3(0.5, 0.4, 0.7))
     this._uSunDirScene = uniform(new THREE.Vector3(0.5, 0.6, 0.4))
     this._uTime = uniform(0)
+    this._uBasisEast = uniform(new THREE.Vector3(1, 0, 0))
+    this._uBasisUp = uniform(new THREE.Vector3(0, 1, 0))
+    this._uBasisSouth = uniform(new THREE.Vector3(0, 0, 1))
 
     this.stats = {
       activeTiles: 0,
@@ -239,10 +264,32 @@ export class RealCitySystem extends Subsystem {
     this._group.name = 'RealCitySystemRoot'
     ctx.scene.add(this._group)
 
+    const af = ctx.anchorFrame
+    if (af) {
+      this._uBasisEast.value.set(af.basis.east.x, af.basis.east.y, af.basis.east.z)
+      this._uBasisUp.value.set(af.basis.up.x, af.basis.up.y, af.basis.up.z)
+      this._uBasisSouth.value.set(af.south.x, af.south.y, af.south.z)
+    }
+
     this._buildingMat = this._createSharedBuildingMaterial()
     this._waterMat = this._createSharedWaterMaterial()
     this._roadMat = this._createSharedRoadMaterial()
     this._treeMat = this._createSharedTreeMaterial()
+
+    const ws = ctx.worldState
+    if (!ws.cities) {
+      ws.cities = {
+        treeSites: [],
+        parkSites: [],
+        siteVersion: 0,
+        procTreesActive: false,
+      }
+    } else {
+      if (!Array.isArray(ws.cities.treeSites)) ws.cities.treeSites = []
+      if (!Array.isArray(ws.cities.parkSites)) ws.cities.parkSites = []
+      if (typeof ws.cities.siteVersion !== 'number') ws.cities.siteVersion = 0
+      if (typeof ws.cities.procTreesActive !== 'boolean') ws.cities.procTreesActive = false
+    }
   }
 
   // =========================================================================
@@ -263,6 +310,88 @@ export class RealCitySystem extends Subsystem {
     const vUnitDir = varying(attribute('aUnitDir', 'vec3'))
     const vLocalXZ = varying(attribute('aLocalXZ', 'vec2'))
 
+    // Transform planet radial up `vUnitDir` (ECEF) into Scene/World space
+    const getSceneUpDir = Fn(() => {
+      const uEcef = normalize(vUnitDir)
+      const rawSceneUp = vec3(
+        dot(uEcef, this._uBasisEast),
+        dot(uEcef, this._uBasisUp),
+        dot(uEcef, this._uBasisSouth),
+      )
+      return rawSceneUp.div(max(float(1e-5), length(rawSceneUp)))
+    })
+
+    // Hemisphere-aware poleward shaded aspect (+1 = damp shaded pole-facing stone, -1 = sun-bleached face)
+    const getPolewardShadedAspect = Fn(([uDirScene, nWall]) => {
+      const northAxisScene = vec3(
+        this._uBasisEast.y,
+        this._uBasisUp.y,
+        this._uBasisSouth.y,
+      )
+      const horizNorth = northAxisScene.sub(uDirScene.mul(dot(northAxisScene, uDirScene)))
+      const localNorth = horizNorth.div(max(float(1e-4), length(horizNorth)))
+      const hemiSign = vUnitDir.y.greaterThanEqual(0.0).select(float(1.0), float(-1.0))
+      return clamp(dot(nWall, localNorth).mul(hemiSign), -1.0, 1.0)
+    })
+
+    // Per-pane "Crown Glass" spherical normal bowing & subtle mounting tilt (< 820 m)
+    mat.normalNode = Fn(() => {
+      const baseLocalN = normalize(normalLocal)
+      const nOut = baseLocalN.toVar()
+      const dist = cameraPosition.sub(positionWorld).length()
+
+      If(dist.lessThan(850.0).and(vMeta.z.lessThan(0.2)), () => {
+        const hM = vMeta.x
+        const yLocal = vMeta.y
+        const nonMainWall = smoothstep(0.15, 0.3, vMeta.z)
+        const seed = vMeta.w
+        const tallT = smoothstep(38.0, 105.0, hM)
+
+        const bayWidth = mix(float(3.4), float(3.1), tallT)
+        const floorIdx = floor(yLocal.div(3.6))
+        const colIdx = floor(vLocalXZ.x.div(bayWidth))
+        const winU = fract(vLocalXZ.x.div(bayWidth))
+        const winV = fract(yLocal.div(3.6))
+
+        const padU = mix(float(0.18), float(0.1), tallT)
+        const padVBot = mix(float(0.24), float(0.14), tallT)
+        const padVTop = mix(float(0.84), float(0.9), tallT)
+
+        const paneU = clamp(
+          winU.sub(padU).div(max(float(0.05), float(1.0).sub(padU.mul(2.0)))),
+          0.0,
+          1.0,
+        )
+        const paneV = clamp(
+          winV.sub(padVBot).div(max(float(0.05), padVTop.sub(padVBot))),
+          0.0,
+          1.0,
+        )
+        const rawPane = smoothstep(padU, padU.add(0.06), winU)
+          .mul(smoothstep(float(1.0).sub(padU), float(1.0).sub(padU).sub(0.06), winU))
+          .mul(smoothstep(padVBot, padVBot.add(0.07), winV))
+          .mul(smoothstep(padVTop, padVTop.sub(0.07), winV))
+
+        nOut.assign(
+          evalCrownGlassNormalTSL({
+            nWall: baseLocalN,
+            uDir: getSceneUpDir(),
+            paneU,
+            paneV,
+            floorIdx,
+            colIdx,
+            seed,
+            inPane: rawPane,
+            isRoof: nonMainWall,
+            tallT,
+            camDistM: dist,
+          }),
+        )
+      })
+
+      return transformNormalToView(nOut)
+    })()
+
     mat.colorNode = Fn(() => {
       const hM = vMeta.x
       const yLocal = vMeta.y
@@ -271,9 +400,11 @@ export class RealCitySystem extends Subsystem {
 
       const isRoof = smoothstep(0.65, 0.9, surf)
       const isCrown = smoothstep(0.15, 0.3, surf).mul(float(1.0).sub(isRoof))
+      const nonMainWall = smoothstep(0.15, 0.3, surf)
       const tallT = smoothstep(38.0, 105.0, hM)
 
-      const dist = cameraPosition.sub(positionWorld).length()
+      const viewToCam = cameraPosition.sub(positionWorld)
+      const dist = viewToCam.length()
       const detailFade = float(1.0).sub(smoothstep(800.0, 3600.0, dist))
 
       // Ground-contact ambient occlusion so buildings anchor cleanly onto streets
@@ -282,6 +413,8 @@ export class RealCitySystem extends Subsystem {
       // Architectural window grid & dark mullions (uniform metric spacing along wall perimeter)
       const bayWidth = mix(float(3.4), float(3.1), tallT)
       const floorHeight = float(3.6)
+      const floorIdx = floor(yLocal.div(floorHeight))
+      const colIdx = floor(vLocalXZ.x.div(bayWidth))
       const winU = fract(vLocalXZ.x.div(bayWidth))
       const winV = fract(yLocal.div(floorHeight))
 
@@ -298,10 +431,10 @@ export class RealCitySystem extends Subsystem {
       // Dark mullion frames & subtle floor spandrel bands
       const mullionFrame = smoothstep(0.06, 0.14, winU).mul(smoothstep(0.94, 0.86, winU))
       const spandrel = smoothstep(0.12, 0.24, winV)
-      const frameCol = vColor.mul(mix(float(0.42), float(0.76), mullionFrame.mul(spandrel)))
+      const frameCol = vColor.mul(mix(float(0.42), float(0.76), mullionFrame.mul(spandrel))).toVar()
 
-      // Sky-Fresnel glass reflection: pow(1 - ndv, 3.5) * skyRefl
-      const viewDir = normalize(cameraPosition.sub(positionWorld))
+      // Sky-Fresnel glass reflection (uses Crown-Glass bowed normalWorld for per-pane glints!)
+      const viewDir = viewToCam.div(max(float(1e-4), dist))
       const nW = normalize(normalWorld)
       const ndv = clamp(dot(nW, viewDir), 0.0, 1.0)
       const fresnel = pow(float(1.0).sub(ndv), 3.5)
@@ -315,7 +448,61 @@ export class RealCitySystem extends Subsystem {
 
       const glassBase = vColor.mul(mix(float(0.52), float(0.82), tallT))
       const reflStrength = mix(float(0.32), float(1.15), tallT)
-      const paneCol = glassBase.add(skyRefl.mul(fresnel).mul(reflStrength))
+      const paneCol = glassBase.add(skyRefl.mul(fresnel).mul(reflStrength)).toVar()
+
+      // Close-range (< 1,200 m) masonry courses/runoff/patina + daytime 3D parallax interior rooms
+      If(dist.lessThan(CITY_FACADE_CONSTANTS.MAX_DETAIL_DIST_M).and(surf.lessThan(0.3)), () => {
+        const nWallGeo = normalize(normalWorldGeometry)
+        const uDirScene = getSceneUpDir()
+        const shadedAspect = getPolewardShadedAspect(uDirScene, nWallGeo)
+
+        const weather = evalMasonryWeatheringTSL({
+          hM,
+          yLocal,
+          colCoord: vLocalXZ.x,
+          tallT,
+          seed,
+          shadedAspect,
+          camDistM: dist,
+          isRoof: nonMainWall,
+        })
+        frameCol.assign(frameCol.mul(weather.tint))
+
+        If(rawPane.greaterThan(0.01).and(dist.lessThan(1120.0)), () => {
+          const paneU = clamp(
+            winU.sub(padU).div(max(float(0.05), float(1.0).sub(padU.mul(2.0)))),
+            0.0,
+            1.0,
+          )
+          const paneV = clamp(
+            winV.sub(padVBot).div(max(float(0.05), padVTop.sub(padVBot))),
+            0.0,
+            1.0,
+          )
+          const winHash = fract(
+            sin(floorIdx.mul(17.3).add(colIdx.mul(31.7)).add(seed.mul(91.1))).mul(43758.5453),
+          )
+          const room = evalInteriorRoomTSL({
+            paneU,
+            paneV,
+            uDir: uDirScene,
+            nWall: nWallGeo,
+            viewRay: viewDir.negate(),
+            tallT,
+            roomHash: winHash,
+            inPane: rawPane,
+            isRoof: nonMainWall,
+            camDistM: dist,
+          })
+
+          // Behind semi-reflective exterior glazing, reveal 3D parallax ceiling/walls/floor
+          const interiorThroughGlass = room.dayColor
+            .mul(float(1.0).sub(clamp(fresnel.mul(0.82), 0.0, 0.82)))
+            .add(glassBase.mul(0.58))
+            .add(skyRefl.mul(fresnel).mul(reflStrength))
+          paneCol.assign(mix(paneCol, interiorThroughGlass, room.lodFade))
+        })
+      })
 
       const mainFacade = mix(frameCol, paneCol, paneMask).mul(baseAO)
 
@@ -336,8 +523,10 @@ export class RealCitySystem extends Subsystem {
       const hM = vMeta.x
       const yLocal = vMeta.y
       const surf = vMeta.z
+      const seed = vMeta.w
       const isRoof = smoothstep(0.65, 0.9, surf)
       const isCrown = smoothstep(0.15, 0.3, surf).mul(float(1.0).sub(isRoof))
+      const nonMainWall = smoothstep(0.15, 0.3, surf)
       const tallT = smoothstep(38.0, 105.0, hM)
 
       const bayWidth = mix(float(3.4), float(3.1), tallT)
@@ -348,7 +537,25 @@ export class RealCitySystem extends Subsystem {
         .mul(smoothstep(0.18, 0.26, winV))
         .mul(smoothstep(0.88, 0.8, winV))
 
-      const masonryRough = mix(float(0.82), float(0.44), tallT)
+      const masonryRough = mix(float(0.82), float(0.44), tallT).toVar()
+      const dist = cameraPosition.sub(positionWorld).length()
+      If(dist.lessThan(CITY_FACADE_CONSTANTS.MAX_DETAIL_DIST_M).and(surf.lessThan(0.3)), () => {
+        const nWallGeo = normalize(normalWorldGeometry)
+        const uDirScene = getSceneUpDir()
+        const shadedAspect = getPolewardShadedAspect(uDirScene, nWallGeo)
+        const weather = evalMasonryWeatheringTSL({
+          hM,
+          yLocal,
+          colCoord: vLocalXZ.x,
+          tallT,
+          seed,
+          shadedAspect,
+          camDistM: dist,
+          isRoof: nonMainWall,
+        })
+        masonryRough.assign(clamp(masonryRough.add(weather.roughnessDelta), 0.14, 0.96))
+      })
+
       const glassRough = mix(float(0.34), float(0.14), tallT)
       const wallRough = mix(masonryRough, glassRough, paneMask)
       return mix(mix(wallRough, float(0.68), isCrown), float(0.88), isRoof)
@@ -364,18 +571,20 @@ export class RealCitySystem extends Subsystem {
       return mix(mix(wallMetal, float(0.32), isCrown), float(0.08), isRoof)
     })()
 
-    // Glowing warm & cool illuminated office/apartment windows at dusk & night!
+    // Glowing 3D parallax interior office/apartment rooms at dusk & night (+ subtle daytime ceiling strips)
     mat.emissiveNode = Fn(() => {
       const uDir = normalize(vUnitDir)
       const sunDir = normalize(this._uSunDirECEF)
       const ndl = dot(uDir, sunDir)
       const nightMask = smoothstep(0.14, -0.08, ndl)
+      const dayLitMask = smoothstep(-0.08, 0.25, ndl)
 
       const hM = vMeta.x
       const yLocal = vMeta.y
       const surf = vMeta.z
       const seed = vMeta.w
-      const mainWallMask = float(1.0).sub(smoothstep(0.15, 0.3, surf))
+      const nonMainWall = smoothstep(0.15, 0.3, surf)
+      const mainWallMask = float(1.0).sub(nonMainWall)
       const tallT = smoothstep(38.0, 105.0, hM)
 
       const bayWidth = mix(float(3.4), float(3.1), tallT)
@@ -401,8 +610,65 @@ export class RealCitySystem extends Subsystem {
 
       // Subtle daytime skylight bounce so shadowed downtown canyons aren't crushed black
       const dayFill = vec3(0.045, 0.058, 0.075).mul(smoothstep(-0.1, 0.25, ndl))
-      const nightWindows = winCol.mul(inPane).mul(isLit).mul(mainWallMask).mul(nightMask).mul(1.75)
-      return dayFill.add(nightWindows)
+      const windowEmit = winCol.mul(inPane).mul(isLit).mul(mainWallMask).mul(nightMask).mul(1.75).toVar()
+
+      const viewVec = positionWorld.sub(cameraPosition)
+      const dist = viewVec.length()
+
+      If(
+        dist.lessThan(1120.0).and(surf.lessThan(0.3)).and(inPane.greaterThan(0.01)),
+        () => {
+          const padU = mix(float(0.18), float(0.1), tallT)
+          const padVBot = mix(float(0.24), float(0.14), tallT)
+          const padVTop = mix(float(0.84), float(0.9), tallT)
+          const paneU = clamp(
+            winU.sub(padU).div(max(float(0.05), float(1.0).sub(padU.mul(2.0)))),
+            0.0,
+            1.0,
+          )
+          const paneV = clamp(
+            winV.sub(padVBot).div(max(float(0.05), padVTop.sub(padVBot))),
+            0.0,
+            1.0,
+          )
+
+          const nWallGeo = normalize(normalWorldGeometry)
+          const uDirScene = getSceneUpDir()
+          const viewRay = viewVec.div(max(float(1e-4), dist))
+          const room = evalInteriorRoomTSL({
+            paneU,
+            paneV,
+            uDir: uDirScene,
+            nWall: nWallGeo,
+            viewRay,
+            tallT,
+            roomHash: winHash,
+            inPane,
+            isRoof: nonMainWall,
+            camDistM: dist,
+          })
+
+          const litRoomCol = mix(room.nightColor, room.nightColor.mul(winCol).mul(1.25), 0.32)
+          const room3DNight = litRoomCol
+            .mul(isLit)
+            .mul(1.95)
+            .add(room.dayColor.mul(float(1.0).sub(isLit)).mul(0.16))
+            .mul(inPane)
+            .mul(mainWallMask)
+            .mul(nightMask)
+
+          const room3DDay = room.nightColor
+            .mul(isLit)
+            .mul(inPane)
+            .mul(mainWallMask)
+            .mul(dayLitMask)
+            .mul(0.2)
+
+          windowEmit.assign(mix(windowEmit, room3DNight, room.lodFade).add(room3DDay.mul(room.lodFade)))
+        },
+      )
+
+      return dayFill.add(windowEmit)
     })()
 
     return mat
@@ -667,6 +933,37 @@ export class RealCitySystem extends Subsystem {
     return root
   }
 
+  _sampleTileDemState(tx, ty, ws) {
+    const sampleZoom = ws?.planet?.sampleRealElevationWithZoom
+    const sampleElev = ws?.planet?.sampleRealElevation
+    const hasZoomApi = typeof sampleZoom === 'function'
+    const probeElevs = new Float32Array(DEM_PROBE_UVS.length)
+    let minZoom = hasZoomApi ? Infinity : -1
+
+    for (let i = 0; i < DEM_PROBE_UVS.length; i++) {
+      const [u, v] = DEM_PROBE_UVS[i]
+      const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, u, v)
+      if (hasZoomApi) {
+        const res = sampleZoom(ll.latDeg, ll.lonDeg)
+        const elev = Number.isFinite(res?.elev)
+          ? res.elev
+          : Number.isFinite(res?.elevation)
+            ? res.elevation
+            : sampleElev
+              ? sampleElev(ll.latDeg, ll.lonDeg)
+              : 0
+        const z = Number.isFinite(res?.zoom) ? res.zoom : 0
+        probeElevs[i] = elev
+        if (z < minZoom) minZoom = z
+      } else {
+        probeElevs[i] = sampleElev ? sampleElev(ll.latDeg, ll.lonDeg) : 0
+      }
+    }
+
+    if (!Number.isFinite(minZoom)) minZoom = 0
+    return { minZoom, probeElevs, hasZoomApi }
+  }
+
   _requestTile(tx, ty, dist2) {
     const key = `${CITY_ZOOM}/${tx}/${ty}`
     let rec = this._tiles.get(key)
@@ -694,9 +991,15 @@ export class RealCitySystem extends Subsystem {
       treeCount: 0,
       roadSegCount: 0,
       hasWater: false,
-      bytes: null,
+      rawBytes: null,
       midGround: 0,
+      builtDemVersion: -1,
+      builtDemZoom: -1,
+      probeElevs: null,
       rebuiltWithDem: false,
+      treeSites: null,
+      parkSites: null,
+      siteRevision: 0,
     }
     this._tiles.set(key, rec)
     this._queue.push(rec)
@@ -741,7 +1044,10 @@ export class RealCitySystem extends Subsystem {
         return
       }
 
-      const built = this._buildUnifiedTile(bytes, rec.tx, rec.ty)
+      const rawBytes = new Uint8Array(bytes)
+      const ws = this.ctx.worldState
+      const demState = this._sampleTileDemState(rec.tx, rec.ty, ws)
+      const built = this._buildUnifiedTile(rawBytes, rec.tx, rec.ty)
       if (!built) {
         rec.status = 'empty'
         return
@@ -754,8 +1060,13 @@ export class RealCitySystem extends Subsystem {
       rec.group = tileGroup
 
       this._attachBuiltGeometries(rec, built)
-      rec.bytes = bytes
-      rec.rebuiltWithDem = Math.abs(built.midGround) > 0.01
+      rec.builtDemVersion = ws.planet.demVersion ?? 0
+      rec.builtDemZoom = demState.minZoom
+      rec.probeElevs = demState.probeElevs
+      // Retain compact ~30 KB PBF buffer until high-res (>= z13) DEM has snapped this tile
+      rec.rawBytes = demState.hasZoomApi && demState.minZoom >= 13 ? null : rawBytes
+      rec.rebuiltWithDem = demState.hasZoomApi ? demState.minZoom >= 12 : Math.abs(built.midGround) > 0.01
+      rec.siteRevision = ++this._siteRevisionCounter
       rec.status = 'ready'
     } catch {
       rec.status = 'failed'
@@ -790,6 +1101,9 @@ export class RealCitySystem extends Subsystem {
     swapMesh('waterMesh', built.waterGeo, this._waterMat, 'RealWater', false, false)
     swapMesh('roadMesh', built.roadGeo, this._roadMat, 'RealRoad', false, true)
     swapMesh('treeMesh', built.treeGeo, this._treeMat, 'RealTrees', true, true)
+    if (rec.treeMesh && this.ctx?.worldState?.cities?.procTreesActive) {
+      rec.treeMesh.visible = false
+    }
 
     rec.centerECEF = built.centerECEF
     rec.midGround = built.midGround
@@ -797,6 +1111,8 @@ export class RealCitySystem extends Subsystem {
     rec.treeCount = built.treeCount
     rec.roadSegCount = built.roadSegCount
     rec.hasWater = Boolean(built.waterGeo)
+    rec.treeSites = built.treeSites || []
+    rec.parkSites = built.parkSites || []
   }
 
   // =========================================================================
@@ -804,7 +1120,8 @@ export class RealCitySystem extends Subsystem {
   // =========================================================================
 
   _buildUnifiedTile(bytes, tx, ty) {
-    const vt = new VectorTile(new PbfReader(new Uint8Array(bytes)))
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+    const vt = new VectorTile(new PbfReader(u8))
     const af = this.ctx.anchorFrame
     const basis = af.basis
     const south = af.south
@@ -829,9 +1146,10 @@ export class RealCitySystem extends Subsystem {
       midGround,
       centerECEF,
       tileMeters,
+      procTreesActive: Boolean(ws.cities?.procTreesActive),
     }
 
-    // Parse all 4 real OpenFreeMap vector layers from the same VectorTile in ONE pass!
+    // Parse all real OpenFreeMap vector layers from the same VectorTile in ONE pass!
     const bldg = this._buildBuildingsGeo(vt.layers['building'], ctxTile)
     const water = this._buildWaterGeo(vt.layers['water'], ctxTile)
     const roads = this._buildRoadsGeo(vt.layers['transportation'], ctxTile)
@@ -839,11 +1157,19 @@ export class RealCitySystem extends Subsystem {
       vt.layers['landcover'],
       vt.layers['park'],
       vt.layers['landuse'],
+      vt.layers['natural'],
       vt.layers['water'],
       ctxTile,
     )
 
-    if (!bldg.geo && !water.geo && !roads.geo && !trees.geo) {
+    if (
+      !bldg.geo &&
+      !water.geo &&
+      !roads.geo &&
+      !trees.geo &&
+      trees.treeSites.length === 0 &&
+      trees.parkSites.length === 0
+    ) {
       return null
     }
 
@@ -857,6 +1183,8 @@ export class RealCitySystem extends Subsystem {
       roadSegCount: roads.segCount,
       treeGeo: trees.geo,
       treeCount: trees.count,
+      treeSites: trees.treeSites,
+      parkSites: trees.parkSites,
     }
   }
 
@@ -930,14 +1258,34 @@ export class RealCitySystem extends Subsystem {
       if (cu < -0.02 || cu > 1.02 || cv < -0.02 || cv > 1.02) continue
 
       const bLL = tileUVToLatLon(CITY_ZOOM, tx, ty, clampJS(cu, 0, 1), clampJS(cv, 0, 1))
-      const groundElev = Math.max(0, sampleElev ? sampleElev(bLL.latDeg, bLL.lonDeg) : midGround)
-      // Sink foundation 4m below terrain so hillside buildings NEVER float
-      const bottomElev = groundElev + baseH - (baseH === 0 ? 4.0 : 0)
-      const topElev = groundElev + height
+      const centroidElev = Math.max(0, sampleElev ? sampleElev(bLL.latDeg, bLL.lonDeg) : midGround)
+      let minGroundElev = centroidElev
+      let maxGroundElev = centroidElev
+      if (sampleElev) {
+        let ringLen = outer0.length
+        if (ringLen > 3 && outer0[0].x === outer0[ringLen - 1].x && outer0[0].y === outer0[ringLen - 1].y) {
+          ringLen--
+        }
+        const stride = Math.max(1, Math.floor(ringLen / 8))
+        for (let k = 0; k < ringLen; k += stride) {
+          const vu = clampJS(outer0[k].x / extent, 0, 1)
+          const vv = clampJS(outer0[k].y / extent, 0, 1)
+          const vLL = tileUVToLatLon(CITY_ZOOM, tx, ty, vu, vv)
+          const ve = Math.max(0, sampleElev(vLL.latDeg, vLL.lonDeg))
+          if (ve < minGroundElev) minGroundElev = ve
+          if (ve > maxGroundElev) maxGroundElev = ve
+        }
+      }
+      // Roof sits at true street height (maxGroundElev); foundation sinks 12m below lowest corner so hillside buildings NEVER float
+      const roofBase = maxGroundElev
+      const bottomElev = minGroundElev + baseH - (baseH === 0 ? 12.0 : 0)
+      const topElev = roofBase + height
+      const yLocalBot = bottomElev - roofBase
+      const yLocalTop = height
       const seed = hashSeed(tx * 13.7 + cu * 100, ty * 29.3 + cv * 100)
       const [cr, cg, cb] = pickBuildingColor(props, height, seed)
 
-      const cE = latLonAltToECEF(bLL.latDeg, bLL.lonDeg, groundElev)
+      const cE = latLonAltToECEF(bLL.latDeg, bLL.lonDeg, roofBase)
       const cLen = Math.hypot(cE.x, cE.y, cE.z) || R_EARTH
       const ux = cE.x / cLen
       const uy = cE.y / cLen
@@ -1012,11 +1360,10 @@ export class RealCitySystem extends Subsystem {
             const u1 = perimM + edgeLen
             perimM = u1
 
-            const wallH = height - baseH
-            const v0 = pushVert(b0[0], b0[1], b0[2], nx, ny, nz, cr, cg, cb, height, 0, 0, seed, ux, uy, uz, u0, 0)
-            const v1 = pushVert(b1[0], b1[1], b1[2], nx, ny, nz, cr, cg, cb, height, 0, 0, seed, ux, uy, uz, u1, 0)
-            const v2 = pushVert(t1[0], t1[1], t1[2], nx, ny, nz, cr, cg, cb, height, wallH, 0, seed, ux, uy, uz, u1, wallH)
-            const v3 = pushVert(t0[0], t0[1], t0[2], nx, ny, nz, cr, cg, cb, height, wallH, 0, seed, ux, uy, uz, u0, wallH)
+            const v0 = pushVert(b0[0], b0[1], b0[2], nx, ny, nz, cr, cg, cb, height, yLocalBot, 0, seed, ux, uy, uz, u0, yLocalBot)
+            const v1 = pushVert(b1[0], b1[1], b1[2], nx, ny, nz, cr, cg, cb, height, yLocalBot, 0, seed, ux, uy, uz, u1, yLocalBot)
+            const v2 = pushVert(t1[0], t1[1], t1[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0, seed, ux, uy, uz, u1, yLocalTop)
+            const v3 = pushVert(t0[0], t0[1], t0[2], nx, ny, nz, cr, cg, cb, height, yLocalTop, 0, seed, ux, uy, uz, u0, yLocalTop)
             indices.push(v0, v2, v1, v0, v3, v2)
           }
         }
@@ -1026,10 +1373,9 @@ export class RealCitySystem extends Subsystem {
           const tris = Earcut.triangulate(flat2D, holeIndices, 2)
           if (tris.length >= 3) {
             const baseIdx = vertCount
-            const wallH = height - baseH
             for (let k = 0; k < roofPts.length; k++) {
               const rp = roofPts[k]
-              pushVert(rp[0], rp[1], rp[2], upX, upY, upZ, cr, cg, cb, height, wallH, 1, seed, ux, uy, uz, rp[3], rp[4])
+              pushVert(rp[0], rp[1], rp[2], upX, upY, upZ, cr, cg, cb, height, yLocalTop, 1, seed, ux, uy, uz, rp[3], rp[4])
             }
             for (let ti = 0; ti < tris.length; ti += 3) {
               indices.push(baseIdx + tris[ti], baseIdx + tris[ti + 2], baseIdx + tris[ti + 1])
@@ -1078,7 +1424,7 @@ export class RealCitySystem extends Subsystem {
             }
 
             let cPerim = 0
-            const baseWallH = height - baseH
+            const baseWallH = yLocalTop
             for (let k = 0; k < cLenRing; k++) {
               if (vertCount + 4 > MAX_VERTS_PER_MESH) break
               const kn = (k + 1) % cLenRing
@@ -1268,7 +1614,7 @@ export class RealCitySystem extends Subsystem {
   _buildRoadsGeo(layer, t) {
     if (!layer || layer.length === 0) return { geo: null, segCount: 0 }
 
-    const { tx, ty, basis, south, sampleElev, tideM, midGround, centerECEF } = t
+    const { tx, ty, basis, south, sampleElev, tideM, midGround, centerECEF, tileMeters } = t
 
     const pos = []
     const nrm = []
@@ -1299,18 +1645,39 @@ export class RealCitySystem extends Subsystem {
       for (let li = 0; li < lines.length; li++) {
         const line = lines[li]
         if (!line || line.length < 2) continue
-        if (vertCount + line.length * 2 > MAX_VERTS_PER_MESH) break
 
-        // Convert polyline points to RTE scene-space points + outward normals
+        // Subdivide any segment longer than 18 m along the live DEM elevation profile
+        // so asphalt ribbons hug hills smoothly without clipping through sloped terrain tiles!
+        const subUVs = [[line[0].x / extent, line[0].y / extent]]
+        for (let k = 1; k < line.length; k++) {
+          const u0 = line[k - 1].x / extent
+          const v0 = line[k - 1].y / extent
+          const u1 = line[k].x / extent
+          const v1 = line[k].y / extent
+          const segMeters = Math.hypot((u1 - u0) * tileMeters, (v1 - v0) * tileMeters)
+          if (segMeters > ROAD_SUBDIV_METERS) {
+            const steps = Math.min(128, Math.ceil(segMeters / ROAD_SUBDIV_METERS))
+            for (let s = 1; s <= steps; s++) {
+              const frac = s / steps
+              subUVs.push([u0 + (u1 - u0) * frac, v0 + (v1 - v0) * frac])
+            }
+          } else {
+            subUVs.push([u1, v1])
+          }
+        }
+
+        if (vertCount + subUVs.length * 2 > MAX_VERTS_PER_MESH) break
+
+        // Convert subdivided polyline points to RTE scene-space points + outward normals
         const pts = []
-        for (let k = 0; k < line.length; k++) {
-          const u = line[k].x / extent
-          const v = line[k].y / extent
+        for (let k = 0; k < subUVs.length; k++) {
+          const u = subUVs[k][0]
+          const v = subUVs[k][1]
           const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, u, v)
           const gElev = sampleElev ? sampleElev(ll.latDeg, ll.lonDeg) : midGround
           const alt = isBridge > 0.5
             ? Math.max(tideM, gElev) + 2.15
-            : Math.max(0, gElev) + 0.65
+            : Math.max(0, gElev) + 0.38
 
           const pE = latLonAltToECEF(ll.latDeg, ll.lonDeg, alt)
           const px = (pE.x - centerECEF.x) * basis.east.x + (pE.y - centerECEF.y) * basis.east.y + (pE.z - centerECEF.z) * basis.east.z
@@ -1444,11 +1811,11 @@ export class RealCitySystem extends Subsystem {
     return { geo, segCount }
   }
 
-  // --- Layer 4: Real 3D Parks & Forests (`landcover` + `park`, clipped cleanly out of water!) ---
-  _buildTreesGeo(landcoverLayer, parkLayer, landuseLayer, waterLayer, t) {
-    const { tx, ty, basis, south, sampleElev, midGround, centerECEF } = t
+  // --- Layer 4: Real 3D Parks & Forests (`landcover` + `park` + `landuse` + `natural`, clipped cleanly out of water!) ---
+  _buildTreesGeo(landcoverLayer, parkLayer, landuseLayer, naturalLayer, waterLayer, t) {
+    const { tx, ty, basis, south, sampleElev, midGround, centerECEF, procTreesActive } = t
 
-    // Collect qualifying forest / wood / grass / park polygons with fast AABBs
+    // Collect qualifying forest / wood / grass / park / natural polygons with fast AABBs
     const polys = []
     const collectLayer = (layer, mode) => {
       if (!layer || layer.length === 0) return
@@ -1460,21 +1827,40 @@ export class RealCitySystem extends Subsystem {
         const sub = props.subclass ?? ''
 
         let density = 0
+        let kind = 'park'
         if (mode === 'landcover') {
           if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
             density = 1.0
+            kind = 'forest'
           } else if (sub === 'park' || sub === 'garden') {
             density = 0.85
+            kind = 'park'
           } else if (cls === 'grass') {
             density = 0.52
+            kind = 'park'
           } else if (!LANDCOVER_TREE_CLASSES.has(cls) && !LANDCOVER_TREE_SUBCLASSES.has(sub)) {
             continue
           }
         } else if (mode === 'park') {
           density = 0.78
+          kind = 'park'
         } else if (mode === 'landuse') {
-          if (cls === 'park' || sub === 'park' || sub === 'garden') {
+          if (cls === 'forest' || cls === 'wood' || sub === 'forest' || sub === 'wood') {
+            density = 0.95
+            kind = 'forest'
+          } else if (cls === 'park' || cls === 'meadow' || cls === 'grass' || sub === 'park' || sub === 'garden' || sub === 'meadow') {
             density = 0.72
+            kind = 'park'
+          } else {
+            continue
+          }
+        } else if (mode === 'natural') {
+          if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
+            density = 0.98
+            kind = 'forest'
+          } else if (NATURAL_TREE_CLASSES.has(cls) || NATURAL_TREE_CLASSES.has(sub)) {
+            density = 0.5
+            kind = 'park'
           } else {
             continue
           }
@@ -1501,7 +1887,7 @@ export class RealCitySystem extends Subsystem {
             if (v > maxV) maxV = v
           }
           if (maxU < 0 || minU > 1 || maxV < 0 || minV > 1) continue
-          polys.push({ rings, invExt, minU, maxU, minV, maxV, density })
+          polys.push({ rings, invExt, minU, maxU, minV, maxV, density, kind })
         }
       }
     }
@@ -1509,9 +1895,10 @@ export class RealCitySystem extends Subsystem {
     collectLayer(landcoverLayer, 'landcover')
     collectLayer(parkLayer, 'park')
     collectLayer(landuseLayer, 'landuse')
-    if (polys.length === 0) return { geo: null, count: 0 }
+    collectLayer(naturalLayer, 'natural')
+    if (polys.length === 0) return { geo: null, count: 0, treeSites: [], parkSites: [] }
 
-    // Collect water exclusion polygons so trees NEVER spawn inside rivers, bays, or park ponds!
+    // Collect water exclusion polygons so trees & wildflowers NEVER spawn inside rivers, bays, or park ponds!
     const waterPolys = []
     if (waterLayer && waterLayer.length > 0) {
       for (let i = 0; i < waterLayer.length; i++) {
@@ -1538,15 +1925,22 @@ export class RealCitySystem extends Subsystem {
       }
     }
 
-    // Deterministically scatter up to 520 trees per tile across a 32x32 jittered grid
-    // traversed in uniform coprime order so parks & forests fill densely without spawning in water!
+    // Deterministically scatter real tree sites & park/meadow flora sites across a 32x32 jittered grid
+    // traversed in uniform coprime order so parks & forests fill naturally without spawning in water!
     const GRID = 32
     const TOTAL_CELLS = GRID * GRID // 1024; gcd(257, 1024) = 1
-    const MAX_SCATTER = 520
+    const maxTrees = procTreesActive ? MAX_PROC_TREES_PER_TILE : MAX_TREES_PER_TILE
     const startOffset = ((tx * 73 + ty * 137) & 511) % TOTAL_CELLS
+    const rawTreeSites = []
     const treeSites = []
+    const parkSites = []
+    const WATER_PROX_MARGIN = 0.025
 
-    for (let step = 0; step < TOTAL_CELLS && treeSites.length < MAX_SCATTER; step++) {
+    for (
+      let step = 0;
+      step < TOTAL_CELLS && (treeSites.length < maxTrees || parkSites.length < MAX_PARK_SITES_PER_TILE);
+      step++
+    ) {
       const cellIdx = (startOffset + step * 257) % TOTAL_CELLS
       const gx = cellIdx % GRID
       const gy = (cellIdx / GRID) | 0
@@ -1555,10 +1949,19 @@ export class RealCitySystem extends Subsystem {
       const u = (gx + 0.14 + jx * 0.72) / GRID
       const v = (gy + 0.14 + jy * 0.72) / GRID
 
-      // Reject points inside any river / bay / pond polygon
+      // Reject points inside any river / bay / pond polygon & detect shoreline/riparian proximity
       let inWater = false
+      let nearWater = false
       for (let wi = 0; wi < waterPolys.length; wi++) {
         const wp = waterPolys[wi]
+        if (
+          u >= wp.minU - WATER_PROX_MARGIN &&
+          u <= wp.maxU + WATER_PROX_MARGIN &&
+          v >= wp.minV - WATER_PROX_MARGIN &&
+          v <= wp.maxV + WATER_PROX_MARGIN
+        ) {
+          nearWater = true
+        }
         if (u < wp.minU || u > wp.maxU || v < wp.minV || v > wp.maxV) continue
         if (pointInRingUV(u, v, wp.rings[0], wp.invExt)) {
           let onIsland = false
@@ -1577,6 +1980,7 @@ export class RealCitySystem extends Subsystem {
       if (inWater) continue
 
       let bestDensity = 0
+      let bestKind = 'park'
       for (let pi = 0; pi < polys.length; pi++) {
         const p = polys[pi]
         if (u < p.minU || u > p.maxU || v < p.minV || v > p.maxV) continue
@@ -1592,22 +1996,92 @@ export class RealCitySystem extends Subsystem {
         }
         if (!inHole && p.density > bestDensity) {
           bestDensity = p.density
+          bestKind = p.kind
           if (bestDensity >= 0.99) break
         }
       }
 
       if (bestDensity <= 0) continue
-      const densRoll = hashSeed(tx * 67.1 + gx * 5.1, ty * 89.3 + gy * 7.3)
-      if (densRoll > bestDensity) continue
+
+      const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, u, v)
+      const gElev = sampleElev ? sampleElev(ll.latDeg, ll.lonDeg) : midGround
+      if (gElev < -0.5) continue
+      const groundElev = Math.max(0, gElev)
 
       const seed = hashSeed(tx * 17.9 + u * 500, ty * 31.3 + v * 500)
-      treeSites.push({ u, v, seed })
+      const seed2 = hashSeed(seed * 91.7 + gx * 3.1, gy * 13.3 + ty * 7.7)
+      const seed3 = hashSeed(seed * 47.1 + gy * 5.3, gx * 29.7 + tx * 11.1)
+      const densRoll = hashSeed(tx * 67.1 + gx * 5.1, ty * 89.3 + gy * 7.3)
+
+      let spawnedTree = false
+      if (treeSites.length < maxTrees && densRoll <= bestDensity) {
+        // Biome- & climate-aware species distribution:
+        // 0 = English Oak, 1 = Scots Pine, 2 = Silver Birch, 3 = Monterey Cypress
+        const absLat = Math.abs(ll.latDeg)
+        const groveRoll = hashSeed(
+          Math.floor((tx + u) * 8) * 19.3 + seed2 * 0.55,
+          Math.floor((ty + v) * 8) * 37.1 + seed3 * 0.55,
+        )
+        let speciesIdx = 0
+        if (groundElev > 420 || absLat > 52) {
+          speciesIdx = groveRoll < 0.58 ? 1 : groveRoll < 0.88 ? 2 : 0
+        } else if ((nearWater || groundElev < 45) && absLat < 46) {
+          speciesIdx = groveRoll < 0.34 ? 3 : groveRoll < 0.62 ? 0 : groveRoll < 0.84 ? 1 : 2
+        } else if (bestKind === 'forest') {
+          speciesIdx = groveRoll < 0.35 ? 1 : groveRoll < 0.65 ? 0 : groveRoll < 0.86 ? 2 : 3
+        } else {
+          speciesIdx = groveRoll < 0.36 ? 0 : groveRoll < 0.62 ? 2 : groveRoll < 0.82 ? 3 : 1
+        }
+
+        const scale = 0.74 + seed * 0.56
+        const rotY = seed2 * TAU
+        const ecef = latLonAltToECEF(ll.latDeg, ll.lonDeg, groundElev - 0.45)
+
+        treeSites.push({
+          latDeg: ll.latDeg,
+          lonDeg: ll.lonDeg,
+          groundElev,
+          ecef,
+          scale,
+          rotY,
+          speciesIdx,
+          tint: seed3,
+        })
+        rawTreeSites.push({ u, v, seed, ll, groundElev })
+        spawnedTree = true
+      }
+
+      // Collect park/meadow/shoreline flora sites for WeedsJS wildflowers, brambles & coastal reeds
+      if (parkSites.length < MAX_PARK_SITES_PER_TILE) {
+        const wantsParkFlora = !spawnedTree || nearWater || seed3 < 0.38
+        if (wantsParkFlora) {
+          parkSites.push({
+            latDeg: ll.latDeg,
+            lonDeg: ll.lonDeg,
+            groundElev,
+            ecef: latLonAltToECEF(ll.latDeg, ll.lonDeg, groundElev - 0.04),
+            kind: bestKind,
+            nearWater: nearWater || (groundElev >= 0.05 && groundElev <= 4.5),
+            scale: 0.95 + seed * 0.65,
+            rotY: seed2 * TAU,
+            tint: seed3,
+            seed,
+          })
+        }
+      }
     }
 
-    if (treeSites.length === 0) return { geo: null, count: 0 }
+    if (treeSites.length === 0 && parkSites.length === 0) {
+      return { geo: null, count: 0, treeSites, parkSites }
+    }
 
-    // Build ONE merged low-poly 3D layered tree mesh per tile:
-    // Each tree = tapered 5-sided bark trunk + 2 stacked organic 6-sided faceted canopy crowns (38 verts/tree)
+    // When ProcForest renders real multi-species ProcThreeTree meshes in Real Earth mode,
+    // skip building the old primitive 2-tier cone geometry completely!
+    if (procTreesActive || rawTreeSites.length === 0) {
+      return { geo: null, count: treeSites.length, treeSites, parkSites }
+    }
+
+    // Fallback primitive tree mesh only when ProcForest is unavailable
     const pos = []
     const nrm = []
     const col = []
@@ -1631,13 +2105,9 @@ export class RealCitySystem extends Subsystem {
     const TRUNK_SIDES = 5
     const CROWN_SIDES = 6
 
-    for (let ti = 0; ti < treeSites.length; ti++) {
+    for (let ti = 0; ti < rawTreeSites.length; ti++) {
       if (vertCount + 42 > MAX_VERTS_PER_MESH) break
-      const { u, v, seed } = treeSites[ti]
-      const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, u, v)
-      const gElev = sampleElev ? sampleElev(ll.latDeg, ll.lonDeg) : midGround
-      if (gElev < -0.5) continue
-      const groundElev = Math.max(0, gElev)
+      const { seed, ll, groundElev } = rawTreeSites[ti]
 
       // Sink base slightly below terrain so sloped hillside trees never float
       const pBase = latLonAltToECEF(ll.latDeg, ll.lonDeg, groundElev - 1.2)
@@ -1767,7 +2237,7 @@ export class RealCitySystem extends Subsystem {
       treeCount++
     }
 
-    if (indices.length === 0) return { geo: null, count: 0 }
+    if (indices.length === 0) return { geo: null, count: treeSites.length, treeSites, parkSites }
 
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
@@ -1780,7 +2250,7 @@ export class RealCitySystem extends Subsystem {
         ? new THREE.Uint32BufferAttribute(indices, 1)
         : new THREE.Uint16BufferAttribute(indices, 1),
     )
-    return { geo, count: treeCount }
+    return { geo, count: treeCount, treeSites, parkSites }
   }
 
   // =========================================================================
@@ -1799,7 +2269,44 @@ export class RealCitySystem extends Subsystem {
       this._group.remove(rec.group)
       rec.group = null
     }
-    rec.bytes = null
+    rec.rawBytes = null
+    rec.probeElevs = null
+    rec.treeSites = null
+    rec.parkSites = null
+  }
+
+  _publishCityFloraSites(ws, readyTiles) {
+    if (!ws.cities) {
+      ws.cities = {
+        treeSites: [],
+        parkSites: [],
+        siteVersion: 0,
+        procTreesActive: false,
+      }
+    }
+    readyTiles.sort((a, b) => a.priority - b.priority)
+    let sig = ''
+    for (let i = 0; i < readyTiles.length; i++) {
+      const r = readyTiles[i]
+      sig += `${r.key}#${r.siteRevision};`
+    }
+    if (sig === this._lastActiveSiteKey) return
+    this._lastActiveSiteKey = sig
+
+    const treeSites = []
+    const parkSites = []
+    for (let i = 0; i < readyTiles.length; i++) {
+      const r = readyTiles[i]
+      if (r.treeSites && r.treeSites.length > 0) {
+        for (let j = 0; j < r.treeSites.length; j++) treeSites.push(r.treeSites[j])
+      }
+      if (r.parkSites && r.parkSites.length > 0) {
+        for (let j = 0; j < r.parkSites.length; j++) parkSites.push(r.parkSites[j])
+      }
+    }
+    ws.cities.treeSites = treeSites
+    ws.cities.parkSites = parkSites
+    ws.cities.siteVersion = (ws.cities.siteVersion ?? 0) + 1
   }
 
   render(renderer, scene, camera, worldState) {
@@ -1812,6 +2319,14 @@ export class RealCitySystem extends Subsystem {
     const showCities = ws.planet.mode === 'real-earth' && ws.toggles.cities && ws.camera.altitude < 22_000
     this._group.visible = showCities
     if (!showCities) {
+      if (this._lastActiveSiteKey !== '') {
+        this._lastActiveSiteKey = ''
+        if (ws.cities) {
+          ws.cities.treeSites = []
+          ws.cities.parkSites = []
+          ws.cities.siteVersion = (ws.cities.siteVersion ?? 0) + 1
+        }
+      }
       this.stats.activeTiles = 0
       this.stats.buildingsRendered = 0
       this.stats.treesRendered = 0
@@ -1825,9 +2340,13 @@ export class RealCitySystem extends Subsystem {
     const s = ws.astronomy.sunDirECEF
     this._uSunDirECEF.value.set(s.x, s.y, s.z).normalize()
     af.ecefDirToScene(s, this._uSunDirScene.value).normalize()
+    this._uBasisEast.value.set(af.basis.east.x, af.basis.east.y, af.basis.east.z)
+    this._uBasisUp.value.set(af.basis.up.x, af.basis.up.y, af.basis.up.z)
+    this._uBasisSouth.value.set(af.south.x, af.south.y, af.south.z)
     this._uTime.value = ws.realElapsedSec ?? 0
 
     const showWater = Boolean(ws.toggles.water)
+    const procTreesActive = Boolean(ws.cities?.procTreesActive)
 
     const { tx: cx, ty: cy } = latLonToTileXY(ws.camera.latDeg, ws.camera.lonDeg, CITY_ZOOM)
     const n = 1 << CITY_ZOOM
@@ -1847,7 +2366,10 @@ export class RealCitySystem extends Subsystem {
     }
 
     const camECEF = ws.camera.ecef
-    const sampleElev = ws.planet.sampleRealElevation
+    const hasDemVersion = typeof ws.planet.demVersion === 'number'
+    const curDemVersion = hasDemVersion ? ws.planet.demVersion : 0
+    const periodicDemCheck = this._frameCounter % 12 === 0
+    const activeReadyTiles = []
     let activeTiles = 0
     let buildings = 0
     let trees = 0
@@ -1857,22 +2379,55 @@ export class RealCitySystem extends Subsystem {
 
     for (const [key, rec] of this._tiles) {
       const isWanted = wantedKeys.has(key)
-      if (
-        isWanted &&
-        rec.status === 'ready' &&
-        rec.bytes &&
-        rebuiltThisFrame < 1 &&
-        this._frameCounter % 20 === 0 &&
-        sampleElev
-      ) {
-        const midLL = tileUVToLatLon(CITY_ZOOM, rec.tx, rec.ty, 0.5, 0.5)
-        const nowGround = sampleElev(midLL.latDeg, midLL.lonDeg)
-        if (Math.abs(nowGround - rec.midGround) > 4.0) {
-          const rebuilt = this._buildUnifiedTile(rec.bytes, rec.tx, rec.ty)
-          if (rebuilt && rec.group) {
-            this._attachBuiltGeometries(rec, rebuilt)
-            rec.rebuiltWithDem = true
-            rebuiltThisFrame++
+
+      // Auto-resnap cached tiles onto newly arrived high-res AWS Terrarium DEM (max 2 tiles/frame, 0 network calls!)
+      if (isWanted && rec.status === 'ready' && rec.rawBytes && rebuiltThisFrame < 2) {
+        const versionAdvanced = hasDemVersion && curDemVersion !== rec.builtDemVersion
+        const shouldCheck = versionAdvanced || (periodicDemCheck && (rec.builtDemZoom < 13 || !hasDemVersion))
+        if (shouldCheck) {
+          const nowDem = this._sampleTileDemState(rec.tx, rec.ty, ws)
+          let maxDelta = 0
+          if (rec.probeElevs) {
+            for (let pi = 0; pi < nowDem.probeElevs.length; pi++) {
+              const d = Math.abs(nowDem.probeElevs[pi] - rec.probeElevs[pi])
+              if (d > maxDelta) maxDelta = d
+            }
+          }
+
+          let needsRebuild = false
+          if (nowDem.hasZoomApi) {
+            if (rec.builtDemZoom < 12 && nowDem.minZoom >= 12) {
+              needsRebuild = true
+            } else if (rec.builtDemZoom < 13 && nowDem.minZoom >= 13) {
+              needsRebuild = true
+            } else if (nowDem.minZoom > rec.builtDemZoom && maxDelta > 0.25) {
+              needsRebuild = true
+            } else if (maxDelta > 0.5) {
+              needsRebuild = true
+            }
+          } else if (maxDelta > 0.35) {
+            needsRebuild = true
+          }
+
+          if (needsRebuild) {
+            const rebuilt = this._buildUnifiedTile(rec.rawBytes, rec.tx, rec.ty)
+            if (rebuilt && rec.group) {
+              this._attachBuiltGeometries(rec, rebuilt)
+              rec.builtDemVersion = curDemVersion
+              rec.builtDemZoom = nowDem.minZoom
+              rec.probeElevs = nowDem.probeElevs
+              rec.rebuiltWithDem = true
+              rec.siteRevision = ++this._siteRevisionCounter
+              if (nowDem.hasZoomApi && nowDem.minZoom >= 13) {
+                rec.rawBytes = null
+              }
+              rebuiltThisFrame++
+            }
+          } else {
+            rec.builtDemVersion = curDemVersion
+            if (nowDem.hasZoomApi && nowDem.minZoom >= 13 && rec.builtDemZoom >= 13) {
+              rec.rawBytes = null
+            }
           }
         }
       }
@@ -1884,11 +2439,15 @@ export class RealCitySystem extends Subsystem {
           if (rec.waterMesh) {
             rec.waterMesh.visible = showWater
           }
+          if (rec.treeMesh) {
+            rec.treeMesh.visible = !procTreesActive
+          }
           activeTiles++
           buildings += rec.buildingCount
           trees += rec.treeCount
           roadSegs += rec.roadSegCount
           if (rec.hasWater && showWater) waterTiles++
+          if (rec.status === 'ready') activeReadyTiles.push(rec)
         }
       }
 
@@ -1904,11 +2463,12 @@ export class RealCitySystem extends Subsystem {
       }
     }
 
+    this._publishCityFloraSites(ws, activeReadyTiles)
     this._pumpQueue()
 
     this.stats.activeTiles = activeTiles
     this.stats.buildingsRendered = buildings
-    this.stats.treesRendered = trees
+    this.stats.treesRendered = procTreesActive ? (ws.flora?.culling?.trees?.visible ?? trees) : trees
     this.stats.roadSegsRendered = roadSegs
     this.stats.waterTilesRendered = waterTiles
     this.stats.streaming = this._inFlight

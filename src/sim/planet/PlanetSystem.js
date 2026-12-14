@@ -92,8 +92,11 @@ export class PlanetSystem extends Subsystem {
       detailLevel: 15,
     }
 
+    worldState.planet.demVersion = 0
     worldState.planet.sampleRealElevation = (latDeg, lonDeg) =>
       this._realEarth ? this._realEarth.sampleRealElevation(latDeg, lonDeg) : 0
+    worldState.planet.sampleRealElevationWithZoom = (latDeg, lonDeg) =>
+      this._realEarth ? this._realEarth.sampleRealElevationWithZoom(latDeg, lonDeg) : { elev: 0, zoom: 0 }
 
     worldState.planet.sampleLocalHeight = (x, z) => {
       if (worldState.planet.mode === 'real-earth' && this._realEarth) {
@@ -145,6 +148,7 @@ export class PlanetSystem extends Subsystem {
     this._quadtree.group.visible = !isRealInit
     if (isRealInit) this._realEarth.update(worldState)
     else this._quadtree.update(worldState)
+    worldState.planet.demVersion = this._realEarth ? this._realEarth.demVersion : 0
 
     // Physical unit-sphere Rayleigh atmosphere shell (LEO & Orbit limb) + Ground-to-Stratosphere Sky Dome
     this._buildRayleighAtmosphere(roots.planetRoot)
@@ -250,6 +254,7 @@ export class PlanetSystem extends Subsystem {
     if (p.mode === 'procedural' && p.eraDriftPlaying && !worldState.paused) {
       p.eraMa = (p.eraMa + dt * p.eraDriftSpeedMaPerSec) % 540
     }
+    p.demVersion = this._realEarth ? this._realEarth.demVersion : 0
   }
 
   render(renderer, scene, camera, worldState) {
@@ -275,6 +280,7 @@ export class PlanetSystem extends Subsystem {
     } else {
       this._quadtree.update(ws)
     }
+    ws.planet.demVersion = this._realEarth ? this._realEarth.demVersion : 0
 
     // Sync Atmosphere & Ground-to-Space Sky Dome uniforms
     const s = ws.astronomy.sunDirECEF

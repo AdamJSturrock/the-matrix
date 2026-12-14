@@ -3,21 +3,99 @@ import {
   Fn,
   clamp as tslClamp,
   cos,
+  dot,
   float,
+  length,
+  max,
+  positionGeometry,
   positionLocal,
   sin,
+  smoothstep,
   uniform,
   vec3,
 } from 'three/tsl'
 import { Subsystem } from '../../core/Subsystem.js'
-import { TAU, fbm2D, pcgHash } from '../../core/constants.js'
+import {
+  R_EARTH,
+  TAU,
+  clamp,
+  computeENUBasis,
+  fbm2D,
+  latLonAltToECEF,
+  pcgHash,
+  smoothstep as smoothstepJS,
+} from '../../core/constants.js'
 import { createPlantGeometry } from '../../vendor/weedsjs/geometry.js'
+
+const REAL_EARTH_WEEDS_MAX_ALT = 1200
+const REAL_EARTH_WEEDS_FADE_START = 850
+const REAL_EARTH_WEEDS_MAX_DIST = 1400
+
+const REAL_EARTH_WEEDS = [
+  {
+    species: 'poppy',
+    lod: 'far',
+    capacity: 260,
+    swayStrength: 0.032,
+    plantOpts: { maturity: 0.34, growth: 0.98 },
+    scaleMin: 1.0,
+    scaleMax: 1.65,
+  },
+  {
+    species: 'cornflower',
+    lod: 'far',
+    capacity: 260,
+    swayStrength: 0.032,
+    plantOpts: { maturity: 0.34, growth: 0.98 },
+    scaleMin: 1.0,
+    scaleMax: 1.65,
+  },
+  {
+    species: 'chamomile',
+    lod: 'far',
+    capacity: 260,
+    swayStrength: 0.032,
+    plantOpts: { maturity: 0.34, growth: 0.98 },
+    scaleMin: 1.0,
+    scaleMax: 1.65,
+  },
+  {
+    species: 'bramble',
+    lod: 'far',
+    capacity: 220,
+    swayStrength: 0.015,
+    plantOpts: { maturity: 0.62, growth: 0.95 },
+    scaleMin: 0.95,
+    scaleMax: 1.55,
+  },
+  {
+    species: 'reeds',
+    lod: 'far',
+    capacity: 220,
+    swayStrength: 0.044,
+    plantOpts: { maturity: 0.42, growth: 0.95 },
+    scaleMin: 1.05,
+    scaleMax: 1.75,
+  },
+]
 
 /**
  * Create a WebGPU TSL MeshStandardNodeMaterial that preserves WeedsJS linear-srgb
- * vertex colors and adds quadratic root-anchored wind sway driven by WeatherSim.
+ * vertex colors and adds quadratic root-anchored wind sway + coherent downwind
+ * travelling gust-front waves driven by WeatherSim.
  */
-function createWeedsWindMaterial(uTime, uWind, { maxHeight = 1.5, swayStrength = 0.026, roughness = 0.84 } = {}) {
+function createWeedsWindMaterial(
+  uTime,
+  uWind,
+  uGustStrength,
+  {
+    maxHeight = 1.5,
+    swayStrength = 0.026,
+    roughness = 0.84,
+    uLocalEast = null,
+    uLocalSouth = null,
+  } = {},
+) {
   const mat = new THREE.MeshStandardNodeMaterial({
     vertexColors: true,
     side: THREE.DoubleSide,
@@ -29,16 +107,42 @@ function createWeedsWindMaterial(uTime, uWind, { maxHeight = 1.5, swayStrength =
   const amp = float(swayStrength)
 
   mat.positionNode = Fn(() => {
-    const hNorm = tslClamp(positionLocal.y.mul(hInv), 0.0, 1.0)
+    // Use pre-instance `positionGeometry.y` so plant roots stay anchored on steep hillsides,
+    // while post-instance `positionLocal` drives spatial gust fronts across the valley or park!
+    const hNorm = tslClamp(positionGeometry.y.mul(hInv), 0.0, 1.0)
     const tipWeight = hNorm.mul(hNorm)
+
+    const windLen = max(float(0.25), length(uWind))
+    const windDirX = uWind.x.div(windLen)
+    const windDirZ = uWind.y.div(windLen)
+
+    const horizX = uLocalEast ? dot(positionLocal, uLocalEast) : positionLocal.x
+    const horizZ = uLocalSouth ? dot(positionLocal, uLocalSouth) : positionLocal.z
+
+    const alongWind = horizX.mul(windDirX).add(horizZ.mul(windDirZ))
+    const acrossWind = horizZ.mul(windDirX).sub(horizX.mul(windDirZ))
+
+    // Travelling gust-front wave envelope synced with ProcForest & WeatherSim
+    const front1 = sin(alongWind.mul(0.075).add(acrossWind.mul(0.018)).sub(uTime.mul(1.35)))
+    const front2 = sin(alongWind.mul(0.165).sub(acrossWind.mul(0.045)).sub(uTime.mul(2.15)))
+    const gustCrest = smoothstep(-0.45, 0.85, front1.mul(0.6).add(front2.mul(0.4)))
+    const gustEnvelope = float(0.62).add(
+      gustCrest.mul(float(0.55).add(uGustStrength.mul(0.55))),
+    )
+
     const phase = uTime
-      .mul(1.85)
-      .add(positionLocal.x.mul(2.1))
-      .add(positionLocal.z.mul(1.7))
-      .add(positionLocal.y.mul(0.8))
-    const gust = sin(phase).mul(0.55).add(cos(phase.mul(0.61)).mul(0.28)).add(0.45)
+      .mul(1.95)
+      .add(horizX.mul(2.1))
+      .add(horizZ.mul(1.7))
+      .add(positionGeometry.y.mul(0.9))
+    const stemSway = sin(phase).mul(0.52).add(cos(phase.mul(0.61)).mul(0.26)).add(0.46)
+    const gust = stemSway.mul(gustEnvelope)
     const dx = uWind.x.mul(amp).mul(gust).mul(tipWeight)
     const dz = uWind.y.mul(amp).mul(gust).mul(tipWeight)
+
+    if (uLocalEast && uLocalSouth) {
+      return positionLocal.add(uLocalEast.mul(dx)).add(uLocalSouth.mul(dz))
+    }
     return positionLocal.add(vec3(dx, float(0.0), dz))
   })()
 
@@ -59,25 +163,53 @@ export class WeedsHabitats extends Subsystem {
     this._batches = []
     this._zones = []
     this._group = null
+    this._realGroup = null
+    this._realPools = []
 
     this._uTime = uniform(0)
     this._uWind = uniform(new THREE.Vector2(4, 2))
+    this._uGustStrength = uniform(0.35)
+    this._uLocalEast = uniform(new THREE.Vector3(1, 0, 0))
+    this._uLocalSouth = uniform(new THREE.Vector3(0, 0, 1))
     this._dummy = new THREE.Object3D()
 
     this._lastHorizonVersion = -1
     this._totalInstances = 0
     this._visibleInstances = 0
+
+    // Real-Earth park wildflower / bramble / coastal reed streaming state
+    this._realAnchorECEF = { x: 0, y: 0, z: 0 }
+    this._lastCitySiteVersion = -1
+    this._lastRealSyncECEF = null
+    this._lastRealAltFade = -1
+    this._realTotalInstances = 0
+    this._realVisibleInstances = 0
+    this._realSpeciesActive = 0
+
+    this._tmpPos = new THREE.Vector3()
+    this._tmpEast = new THREE.Vector3()
+    this._tmpUp = new THREE.Vector3()
+    this._tmpSouth = new THREE.Vector3()
+    this._tmpColor = new THREE.Color()
   }
 
   async init(ctx) {
     this.ctx = ctx
-    const { roots, worldState } = ctx
+    const { scene, roots, worldState } = ctx
     const sampleH = worldState.planet.sampleLocalHeight
 
     const group = new THREE.Group()
     group.name = 'WeedsJSHabitats'
     this._group = group
     roots.localRoot.add(group)
+
+    // Real-Earth park flora group lives directly on `scene` (since `roots.localRoot` is hidden in Real Earth mode)
+    const realGroup = new THREE.Group()
+    realGroup.name = 'WeedsJSRealEarthParks'
+    realGroup.visible = false
+    this._realGroup = realGroup
+    scene.add(realGroup)
+    this._initRealEarthPools()
 
     // 1. Sunlit Hillside Vineyard rows (terraced eastern slope)
     this._populateRowCropZone(sampleH, {
@@ -198,7 +330,7 @@ export class WeedsHabitats extends Subsystem {
       }
 
       const maxY = Math.max(0.4, geo.boundingBox ? geo.boundingBox.max.y : 1.2)
-      const mat = createWeedsWindMaterial(this._uTime, this._uWind, {
+      const mat = createWeedsWindMaterial(this._uTime, this._uWind, this._uGustStrength, {
         maxHeight: maxY,
         swayStrength,
         roughness: species === 'vineyard' ? 0.86 : 0.82,
@@ -504,6 +636,196 @@ export class WeedsHabitats extends Subsystem {
     this._visibleInstances = visible
   }
 
+  _initRealEarthPools() {
+    const white = new THREE.Color(1, 1, 1)
+    for (const cfg of REAL_EARTH_WEEDS) {
+      try {
+        const geo = createPlantGeometry(cfg.species, {
+          lod: cfg.lod,
+          variant: 0,
+          ...cfg.plantOpts,
+        })
+        if (!geo.index || geo.index.count === 0) {
+          geo.dispose()
+          continue
+        }
+        const maxY = Math.max(0.4, geo.boundingBox ? geo.boundingBox.max.y : 1.2)
+        const mat = createWeedsWindMaterial(this._uTime, this._uWind, this._uGustStrength, {
+          maxHeight: maxY,
+          swayStrength: cfg.swayStrength,
+          roughness: 0.82,
+          uLocalEast: this._uLocalEast,
+          uLocalSouth: this._uLocalSouth,
+        })
+
+        const mesh = new THREE.InstancedMesh(geo, mat, cfg.capacity)
+        mesh.name = `WeedsReal_${cfg.species}`
+        mesh.frustumCulled = false
+        mesh.count = 0
+        mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+        mesh.setColorAt(0, white)
+        if (mesh.instanceColor) {
+          mesh.instanceColor.setUsage(THREE.DynamicDrawUsage)
+          mesh.instanceColor.needsUpdate = true
+        }
+
+        this._realGroup.add(mesh)
+        this._realPools.push({
+          ...cfg,
+          mesh,
+          maxY,
+          count: 0,
+        })
+      } catch (err) {
+        console.warn(`[WeedsHabitats] Skipping Real-Earth species "${cfg.species}":`, err)
+      }
+    }
+  }
+
+  _syncRealEarthParks(worldState, altFade) {
+    const sites = worldState.cities?.parkSites
+    if (!sites || sites.length === 0 || this._realPools.length === 0 || altFade <= 0.001) {
+      for (const pool of this._realPools) {
+        pool.count = 0
+        pool.mesh.count = 0
+      }
+      this._realTotalInstances = sites?.length ?? 0
+      this._realVisibleInstances = 0
+      this._realSpeciesActive = 0
+      return
+    }
+
+    const af = this.ctx.anchorFrame
+    const camECEF = worldState.camera.ecef
+    const camR = Math.hypot(camECEF.x, camECEF.y, camECEF.z) || R_EARTH
+    const camDirX = camECEF.x / camR
+    const camDirY = camECEF.y / camR
+    const camDirZ = camECEF.z / camR
+    const cosHorizon = R_EARTH / Math.max(R_EARTH + 1, camR)
+    const sampleElev = worldState.planet.sampleRealElevation
+    const maxDist2 = REAL_EARTH_WEEDS_MAX_DIST * REAL_EARTH_WEEDS_MAX_DIST
+
+    this._realAnchorECEF.x = camECEF.x
+    this._realAnchorECEF.y = camECEF.y
+    this._realAnchorECEF.z = camECEF.z
+
+    // Reset per-pool write cursors
+    for (const pool of this._realPools) {
+      pool.count = 0
+    }
+
+    const poolBySpecies = new Map()
+    for (const p of this._realPools) poolBySpecies.set(p.species, p)
+    const flowerSpecies = ['poppy', 'cornflower', 'chamomile']
+
+    const tmpPos = this._tmpPos
+    const tmpEast = this._tmpEast
+    const tmpUp = this._tmpUp
+    const tmpSouth = this._tmpSouth
+    const tmpColor = this._tmpColor
+
+    let visibleTotal = 0
+    let candidateTotal = 0
+
+    for (let i = 0; i < sites.length; i++) {
+      const st = sites[i]
+      // Ground flush onto live Terrarium DEM elevation
+      const liveElev =
+        typeof sampleElev === 'function' ? sampleElev(st.latDeg, st.lonDeg) : st.groundElev ?? 0
+      if (liveElev < -0.25) continue
+      const groundElev = Math.max(0, liveElev)
+      const ecef = latLonAltToECEF(st.latDeg, st.lonDeg, groundElev - 0.03)
+
+      const dx = ecef.x - camECEF.x
+      const dy = ecef.y - camECEF.y
+      const dz = ecef.z - camECEF.z
+      const dist2 = dx * dx + dy * dy + dz * dz
+      candidateTotal++
+      if (dist2 > maxDist2) continue
+
+      const sR = Math.hypot(ecef.x, ecef.y, ecef.z) || R_EARTH
+      const dotCam = (ecef.x * camDirX + ecef.y * camDirY + ecef.z * camDirZ) / sR
+      if (dotCam < cosHorizon - 0.004) continue
+
+      // Classify site habitat -> coastal/riparian reeds, forest-edge bramble, or wildflower meadow
+      const seed = Number.isFinite(st.seed) ? st.seed : 0.5
+      let targetSpecies = 'poppy'
+      if (st.nearWater || (groundElev >= 0.05 && groundElev <= 5.5 && seed < 0.45)) {
+        targetSpecies = 'reeds'
+      } else if (st.kind === 'forest' || seed > 0.78) {
+        targetSpecies = 'bramble'
+      } else {
+        // Spatial flower patch clustering so parks show organic drifts of poppies, cornflowers & chamomile
+        const patchIdx = Math.floor(
+          pcgHash(Math.floor(st.latDeg * 2400), Math.floor(st.lonDeg * 2400), 917) * 3,
+        ) % 3
+        targetSpecies = flowerSpecies[patchIdx]
+      }
+
+      const pool = poolBySpecies.get(targetSpecies)
+      if (!pool || pool.count >= pool.capacity) continue
+
+      af.ecefToCameraRel(ecef, this._realAnchorECEF, tmpPos)
+      const enu = computeENUBasis(st.latDeg, st.lonDeg)
+      af.ecefDirToScene(enu.east, tmpEast).normalize()
+      af.ecefDirToScene(enu.up, tmpUp).normalize()
+      af.ecefDirToScene(
+        { x: -enu.north.x, y: -enu.north.y, z: -enu.north.z },
+        tmpSouth,
+      ).normalize()
+
+      const baseScale = pool.scaleMin + seed * (pool.scaleMax - pool.scaleMin)
+      const scale = baseScale * altFade
+      const rotY = Number.isFinite(st.rotY) ? st.rotY : seed * TAU
+      const c = Math.cos(rotY) * scale
+      const s = Math.sin(rotY) * scale
+      const idx = pool.count
+      const arr = pool.mesh.instanceMatrix.array
+      const o = idx * 16
+
+      arr[o + 0] = tmpEast.x * c - tmpSouth.x * s
+      arr[o + 1] = tmpEast.y * c - tmpSouth.y * s
+      arr[o + 2] = tmpEast.z * c - tmpSouth.z * s
+      arr[o + 3] = 0
+
+      arr[o + 4] = tmpUp.x * scale
+      arr[o + 5] = tmpUp.y * scale
+      arr[o + 6] = tmpUp.z * scale
+      arr[o + 7] = 0
+
+      arr[o + 8] = tmpEast.x * s + tmpSouth.x * c
+      arr[o + 9] = tmpEast.y * s + tmpSouth.y * c
+      arr[o + 10] = tmpEast.z * s + tmpSouth.z * c
+      arr[o + 11] = 0
+
+      arr[o + 12] = tmpPos.x
+      arr[o + 13] = tmpPos.y
+      arr[o + 14] = tmpPos.z
+      arr[o + 15] = 1
+
+      const shade = 0.88 + (st.tint ?? 0.5) * 0.24
+      tmpColor.setRGB(shade, shade, shade)
+      pool.mesh.setColorAt(idx, tmpColor)
+
+      pool.count++
+      visibleTotal++
+    }
+
+    let speciesActive = 0
+    for (const pool of this._realPools) {
+      pool.mesh.count = pool.count
+      pool.mesh.instanceMatrix.needsUpdate = true
+      if (pool.mesh.instanceColor) pool.mesh.instanceColor.needsUpdate = true
+      if (pool.count > 0) speciesActive++
+    }
+
+    this._realTotalInstances = Math.max(visibleTotal, candidateTotal)
+    this._realVisibleInstances = visibleTotal
+    this._realSpeciesActive = speciesActive
+    this._lastRealSyncECEF = { x: camECEF.x, y: camECEF.y, z: camECEF.z }
+    this._lastRealAltFade = altFade
+  }
+
   render(renderer, scene, camera, worldState) {
     void renderer
     void scene
@@ -511,12 +833,79 @@ export class WeedsHabitats extends Subsystem {
 
     const ws = worldState
     const alt = ws.camera.altitude
+
+    // Live wind & travelling gust-front sync from WeatherSim
+    this._uTime.value = ws.realElapsedSec
+    const wv = ws.weather.windVector
+    this._uWind.value.set(wv?.x ?? 4, wv?.z ?? 2)
+    this._uGustStrength.value = clamp(0.28 + (ws.weather.stormIndex ?? 0.12) * 0.72, 0.2, 1.0)
+
+    if (ws.planet?.mode === 'real-earth') {
+      if (this._group) this._group.visible = false
+
+      const parkSites = ws.cities?.parkSites
+      const hasParkSites = Boolean(parkSites && parkSites.length > 0)
+      const altFade =
+        alt >= REAL_EARTH_WEEDS_MAX_ALT
+          ? 0.0
+          : alt <= REAL_EARTH_WEEDS_FADE_START
+            ? 1.0
+            : 1.0 - smoothstepJS(REAL_EARTH_WEEDS_FADE_START, REAL_EARTH_WEEDS_MAX_ALT, alt)
+      const showReal = Boolean(ws.toggles.cities) && alt < REAL_EARTH_WEEDS_MAX_ALT && hasParkSites
+
+      const af = this.ctx.anchorFrame
+      const camECEF = ws.camera.ecef
+      const siteVersion = ws.cities?.siteVersion ?? -1
+
+      if (showReal) {
+        // Keep wind gust axes strictly horizontal in the camera's local curved-Earth tangent plane
+        const camEnu = computeENUBasis(ws.camera.latDeg, ws.camera.lonDeg)
+        af.ecefDirToScene(camEnu.east, this._uLocalEast.value).normalize()
+        af.ecefDirToScene(
+          { x: -camEnu.north.x, y: -camEnu.north.y, z: -camEnu.north.z },
+          this._uLocalSouth.value,
+        ).normalize()
+
+        const camMoved =
+          !this._lastRealSyncECEF ||
+          Math.hypot(
+            camECEF.x - this._lastRealSyncECEF.x,
+            camECEF.y - this._lastRealSyncECEF.y,
+            camECEF.z - this._lastRealSyncECEF.z,
+          ) > 120.0
+        const fadeChanged = Math.abs(altFade - this._lastRealAltFade) > 0.04
+
+        if (siteVersion !== this._lastCitySiteVersion || camMoved || fadeChanged) {
+          this._syncRealEarthParks(ws, altFade)
+          this._lastCitySiteVersion = siteVersion
+        }
+      } else if (siteVersion !== this._lastCitySiteVersion && !hasParkSites) {
+        this._syncRealEarthParks(ws, 0)
+        this._lastCitySiteVersion = siteVersion
+      }
+
+      const activeReal = showReal && this._realVisibleInstances > 0
+      if (this._realGroup) {
+        this._realGroup.visible = activeReal
+        if (activeReal) {
+          af.ecefToCameraRel(this._realAnchorECEF, camECEF, this._realGroup.position)
+        }
+      }
+
+      const vis = activeReal ? this._realVisibleInstances : 0
+      const tot = showReal ? this._realTotalInstances : 0
+      ws.flora.culling.crops = {
+        visible: vis,
+        total: tot,
+        culled: Math.max(0, tot - vis),
+      }
+      return
+    }
+
+    // Procedural Tectonic Valley Mode (existing vineyard, crops, reeds, brambles & wildflowers preserved 100%)
+    if (this._realGroup) this._realGroup.visible = false
     const localPos = ws.camera.localPos
     const distFromAnchor = Math.hypot(localPos.x, localPos.z)
-
-    // Live wind sync from WeatherSim
-    this._uTime.value = ws.realElapsedSec
-    this._uWind.value.set(ws.weather.windVector.x, ws.weather.windVector.z)
 
     const show = alt < 6500 && distFromAnchor < 8000
     if (this._group) this._group.visible = show
@@ -539,6 +928,13 @@ export class WeedsHabitats extends Subsystem {
     const c = this.ctx?.worldState.flora.culling.crops
     if (!c) return {}
     const pct = c.total > 0 ? Math.round((c.culled / c.total) * 100) : 0
+    if (this.ctx?.worldState?.planet?.mode === 'real-earth') {
+      return {
+        'Habitat Zones': `${this._realSpeciesActive || this._realPools.length} Real-Earth (Poppy · Cornflower · Chamomile · Bramble · Reeds)`,
+        'Visible Plants': `${c.visible.toLocaleString()} / ${c.total.toLocaleString()}`,
+        'Horizon Culled': `${c.culled.toLocaleString()} (${pct}%)`,
+      }
+    }
     return {
       'Habitat Zones': `${this._zones.length} (Vineyard · Crops · Reeds · Flowers)`,
       'Visible Plants': `${c.visible.toLocaleString()} / ${c.total.toLocaleString()}`,
@@ -547,6 +943,15 @@ export class WeedsHabitats extends Subsystem {
   }
 
   dispose() {
+    for (const pool of this._realPools) {
+      pool.mesh.geometry.dispose()
+      pool.mesh.material.dispose()
+    }
+    this._realPools.length = 0
+    if (this._realGroup) {
+      this.ctx?.scene.remove(this._realGroup)
+      this._realGroup = null
+    }
     for (const b of this._batches) {
       b.mesh.geometry.dispose()
       b.mesh.material.dispose()
