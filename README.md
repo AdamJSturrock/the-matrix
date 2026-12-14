@@ -11,7 +11,7 @@ Built on **Vite + Three.js r187 WebGPU + TSL (Three Shading Language)** with a c
 ## Quick Start
 
 ```bash
-git clone https://github.com/your-org/the-matrix.git
+git clone https://github.com/AdamJSturrock/the-matrix.git
 cd the-matrix
 npm install
 npm run dev
@@ -58,6 +58,8 @@ kernel
 ---
 
 ## Subsystem Roadmap
+
+See [`ROADMAP.md`](ROADMAP.md) for the full phased milestone plan (Phase 0 through Phase 4), difficulty tags, and self-contained contributor tracks!
 
 | Domain | Status | Folder / Module | Vision & Next Milestones |
 |---|---|---|---|
@@ -119,7 +121,7 @@ import { HydrologySim } from './sim/hydrology/HydrologySim.js'
 kernel.register(new HydrologySim())
 ```
 
-See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the floating-origin coordinate system and [`CONTRIBUTING.md`](CONTRIBUTING.md) for PR guidelines and good first issues.
+See [`ROADMAP.md`](ROADMAP.md) for prioritized open tracks, [`ARCHITECTURE.md`](ARCHITECTURE.md) for the floating-origin coordinate system, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for PR guidelines.
 
 ---
 

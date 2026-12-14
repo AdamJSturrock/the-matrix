@@ -50,9 +50,12 @@ cameraRig.applyPreset('leo')
 
 ## Good First Issues & Ideas
 
-- **Live Feed Adapters (`src/sim/telemetry/adapters/`)**: Plug in optional live OpenSky Network ADS-B, CelesTrak SGP4 TLEs, or AISStream vessels via `liveTelemetrySim.registerFeedAdapter()`.
-- **ProcThreeTree Forest Bridge (`src/sim/flora/`)**: Wire `threejs-tree-gen/webgpu` into `horizonGrassSystem.registerTreeFactory()` for relightable procedural oak/pine/cypress forests.
+See [`ROADMAP.md`](ROADMAP.md) for the full phased roadmap! Top self-contained tracks ready for PRs:
+
+- **URL State Permalinks (`src/main.js`, `src/core/CameraRig.js`)**: Sync camera lat/lon/altitude, vision lens, and active toggles to URL query params for one-click shareable views.
+- **Live Feed Adapters (`src/sim/telemetry/adapters/`)**: Plug in optional live OpenSky Network ADS-B, CelesTrak SGP4 TLEs, USGS Earthquakes, or AISStream vessels via `liveTelemetrySim.registerFeedAdapter()`.
 - **Hydrology Subsystem (`src/sim/hydrology/`)**: Carve valley streams draining from highland ridges into the tidal bay, dynamically meeting `worldState.astronomy.tideMeters`.
+- **WebGPU Compute Horizon & Foliage (`src/sim/flora/`)**: Port `HorizonGrassSystem`'s `180×48` horizon sweep and grass scatter to pure TSL compute shaders with indirect draws.
 - **WebGPU Compute Boids (`src/sim/agents/`)**: Port `CrowdSim`'s Reynolds bird boids to a Three.js TSL compute shader supporting 50,000+ birds at 60 FPS.
 - **Real Earth DEM Tile Provider (`src/sim/planet/`)**: Stream AWS Terrarium or GEBCO elevation tiles via `planetSystem.registerElevationTileProvider()`.
 
