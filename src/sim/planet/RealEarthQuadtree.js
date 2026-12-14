@@ -315,13 +315,24 @@ export class RealEarthQuadtree {
       const twiBand = pow(clamp(float(1.0).sub(ndl.sub(0.02).abs().div(0.16)), 0.0, 1.0), 2.2)
       const twiGlow = vec3(0.92, 0.34, 0.1).mul(twiBand).mul(spaceVis).mul(0.24)
 
-      // Subtle solar glint on real oceans from LEO & Orbit
-      const isSea = smoothstep(0.5, -4.0, vElev).mul(this._uWaterVisible)
+      // Distance-attenuated sunlit ocean Fresnel sky reflection + sparkling specular sun path!
+      const isSea = smoothstep(0.4, -2.2, vElev).mul(this._uWaterVisible)
       const viewDir = normalize(positionWorld.negate())
-      const sDot = max(float(0.0), dot(viewDir, normalize(this._uSunDirScene).negate()))
-      const oceanGlint = vec3(1.0, 0.93, 0.82).mul(pow(sDot, 48.0).mul(0.22).mul(isSea).mul(dayLit))
+      const sunScene = normalize(this._uSunDirScene)
+      const reflVec = normalize(sunScene.add(viewDir))
+      const upDot = max(float(0.0), dot(viewDir, vec3(0.0, 1.0, 0.0)))
+      const fresnel = pow(clamp(float(1.0).sub(upDot), 0.0, 1.0), 3.2)
+      const skyRefl = vec3(0.28, 0.56, 0.88).mul(fresnel).mul(0.24).mul(isSea).mul(dayLit)
 
-      return skyFill.add(cityGlow).add(twiGlow).add(oceanGlint)
+      const specHalf = max(float(0.0), dot(vec3(0.0, 1.0, 0.0), reflVec))
+      const sDot = max(float(0.0), dot(viewDir, sunScene.negate()))
+      const lowAltWave = float(1.0).sub(smoothstep(12_000.0, 90_000.0, this._uCamAlt))
+      const sunGlint = vec3(1.0, 0.94, 0.82)
+        .mul(pow(sDot, 42.0).mul(0.26).add(pow(specHalf, 64.0).mul(0.32).mul(lowAltWave)))
+        .mul(isSea)
+        .mul(dayLit)
+
+      return skyFill.add(cityGlow).add(twiGlow).add(skyRefl).add(sunGlint)
     })()
 
     return mat
@@ -441,9 +452,9 @@ export class RealEarthQuadtree {
       }
     }
 
-    // 4 Crack-hiding radial skirts (generous drop seals 1,600m Grand Canyon cliffs across LOD borders!)
+    // 4 Crack-hiding radial skirts (tight drop at z>=12 prevents dark riverbank shadows; deep drop seals canyon cliffs!)
     const tileArcM = (2 * Math.PI * R_EARTH) / (1 << z)
-    const skirtDrop = clampJS(tileArcM * 0.065, 80, 120_000)
+    const skirtDrop = z >= 12 ? clampJS(tileArcM * 0.018, 14, 55) : clampJS(tileArcM * 0.055, 50, 110_000)
     const writeSkirt = (edgeFn, off) => {
       for (let k = 0; k <= N; k++) {
         const src = edgeFn(k)
@@ -457,9 +468,10 @@ export class RealEarthQuadtree {
         positions[dst * 3 + 0] = positions[src * 3 + 0] - radX * skirtDrop
         positions[dst * 3 + 1] = positions[src * 3 + 1] - radY * skirtDrop
         positions[dst * 3 + 2] = positions[src * 3 + 2] - radZ * skirtDrop
-        normals[dst * 3 + 0] = normals[src * 3 + 0]
-        normals[dst * 3 + 1] = normals[src * 3 + 1]
-        normals[dst * 3 + 2] = normals[src * 3 + 2]
+        // Outward radial normal on skirt prevents dark self-shadowing along riverbanks!
+        normals[dst * 3 + 0] = radX
+        normals[dst * 3 + 1] = radY
+        normals[dst * 3 + 2] = radZ
         uvs[dst * 2 + 0] = uvs[src * 2 + 0]
         uvs[dst * 2 + 1] = uvs[src * 2 + 1]
         unitDirs[dst * 3 + 0] = unitDirs[src * 3 + 0]
@@ -557,17 +569,24 @@ export class RealEarthQuadtree {
       : null
 
     try {
-      const [satPrimary, demRes, nightRes] = await Promise.all([
-        fetch(satUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null),
+      // First-wins CDN race at regional zooms (z<=10): fire Esri + EOX in parallel and take whichever responds fastest!
+      // At street zooms (z>=11), Esri has full rooftop resolution; fall back to EOX if Esri fails or times out.
+      const fetchOk = (url) =>
+        fetch(url, { mode: 'cors', credentials: 'omit' }).then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`)
+          return r
+        })
+
+      const satPromise =
+        z <= 10
+          ? Promise.any([fetchOk(satUrl), fetchOk(eoxFallbackUrl)]).catch(() => null)
+          : fetchOk(satUrl).catch(() => fetchOk(eoxFallbackUrl).catch(() => null))
+
+      const [satRes, demRes, nightRes] = await Promise.all([
+        satPromise,
         fetch(demUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null),
         nightUrl ? fetch(nightUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null) : Promise.resolve(null),
       ])
-
-      let satRes = satPrimary && satPrimary.ok ? satPrimary : null
-      if (!satRes) {
-        const fb = await fetch(eoxFallbackUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null)
-        if (fb && fb.ok) satRes = fb
-      }
       if (!satRes) throw new Error('SAT fetch failed')
 
       const satBlob = await satRes.blob()

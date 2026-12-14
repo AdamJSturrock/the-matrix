@@ -60,6 +60,7 @@ export class PlanetSystem extends Subsystem {
     // Shared TSL GPU uniforms for Atmosphere & Ground-to-Space Sky Dome
     this._uSunDirECEF = uniform(new THREE.Vector3(1, 0.2, 0))
     this._uSunDirScene = uniform(new THREE.Vector3(0.5, 0.6, 0.5))
+    this._uCamUpScene = uniform(new THREE.Vector3(0, 1, 0))
     this._uCamUnitAndRadius = uniform(new THREE.Vector4(0, 1, 0, 1.00002))
     this._uSpaceFactor = uniform(0)
     this._uOrbitAtmoFade = uniform(0)
@@ -213,7 +214,9 @@ export class PlanetSystem extends Subsystem {
 
     mat.colorNode = Fn(() => {
       const d = normalize(positionLocal)
-      const dy = max(d.y, float(0.0))
+      const up = normalize(this._uCamUpScene)
+      const rawUp = dot(d, up)
+      const dy = max(rawUp, float(0.0))
       const airmass = float(1.0).div(dy.add(0.14))
       const rayT = clamp(float(1.0).sub(airmass.mul(-0.26).exp()), 0.0, 1.0)
 
@@ -231,7 +234,7 @@ export class PlanetSystem extends Subsystem {
       const col = atmoSky.add(vec3(1.0, 0.92, 0.78).mul(mie))
 
       // Smoothly fades transparent above 12 km -> 75 km revealing pitch-black starry deep space!
-      const alpha = float(1.0).sub(this._uSpaceFactor).mul(smoothstep(-0.18, 0.04, d.y))
+      const alpha = float(1.0).sub(this._uSpaceFactor).mul(smoothstep(-0.18, 0.04, rawUp))
       return vec4(col, alpha)
     })()
 
@@ -280,10 +283,12 @@ export class PlanetSystem extends Subsystem {
 
     const camECEF = ws.camera.ecef
     const camR = Math.hypot(camECEF.x, camECEF.y, camECEF.z) || R_EARTH
+    const camUpECEF = { x: camECEF.x / camR, y: camECEF.y / camR, z: camECEF.z / camR }
+    this.ctx.anchorFrame.ecefDirToScene(camUpECEF, this._uCamUpScene.value).normalize()
     this._uCamUnitAndRadius.value.set(
-      camECEF.x / camR,
-      camECEF.y / camR,
-      camECEF.z / camR,
+      camUpECEF.x,
+      camUpECEF.y,
+      camUpECEF.z,
       camR / R_EARTH,
     )
 

@@ -135,6 +135,17 @@ export class Hud {
               <button class="btn active" data-planet-mode="real-earth">Real Earth</button>
               <button class="btn" data-planet-mode="procedural">Procedural Tectonic</button>
             </div>
+            <div class="search-box">
+              <input
+                type="text"
+                class="search-input"
+                placeholder="Fly anywhere on Earth (Paris, Dubai, Fuji…)"
+                data-el="placeSearch"
+                autocomplete="off"
+              />
+              <button class="btn" data-el="placeSearchBtn">Go</button>
+            </div>
+            <div class="search-results" data-el="searchResults"></div>
             <div class="btn-group" style="margin-bottom:8px;" data-el="destList">
               ${REAL_EARTH_DESTINATIONS.map(
                 (d) => `<button class="btn" data-dest="${d.id}">${d.label}</button>`,
@@ -147,6 +158,18 @@ export class Hud {
             <input type="range" min="0" max="540" step="1" value="0" data-el="eraSlider" />
             <div class="btn-group">
               <button class="btn" data-el="eraDriftBtn">▶ Play Continental Drift</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="section-title">
+              <span>Weather &amp; Storms</span>
+            </div>
+            <div class="btn-group" data-el="weatherPresets">
+              <button class="btn active" data-weather-preset="live">Live</button>
+              <button class="btn" data-weather-preset="clear">Clear</button>
+              <button class="btn" data-weather-preset="clouds">Clouds</button>
+              <button class="btn" data-weather-preset="storm">⚡ Storm</button>
             </div>
           </div>
 
@@ -244,6 +267,79 @@ export class Hud {
         ws.paused = false
         ws.timeScale = scale
       }
+      this.refresh(true)
+    })
+
+    // Fly Anywhere on Earth geocoding search
+    const runSearch = async (autoFlyFirst = false) => {
+      const q = this._els.placeSearch.value.trim()
+      if (q.length < 2) {
+        this._els.searchResults.innerHTML = ''
+        return
+      }
+      this._els.searchResults.innerHTML = '<div class="search-empty">Searching Earth…</div>'
+      try {
+        const results = await this.cameraRig.searchPlaces(q)
+        this._lastSearchResults = results
+        if (!results.length) {
+          this._els.searchResults.innerHTML = '<div class="search-empty">No matching location</div>'
+          return
+        }
+        if (autoFlyFirst) {
+          this.cameraRig.flyToPlace(results[0])
+          this._els.searchResults.innerHTML = ''
+          this._els.placeSearch.value = `${results[0].name}, ${results[0].country}`
+          this.refresh(true)
+          return
+        }
+        this._els.searchResults.innerHTML = results
+          .map(
+            (r, idx) => `
+            <button class="search-item" data-search-idx="${idx}">
+              <span>${r.name}${r.admin1 ? ', ' + r.admin1 : ''}</span>
+              <span class="search-meta">${r.country}</span>
+            </button>`,
+          )
+          .join('')
+      } catch {
+        this._els.searchResults.innerHTML = '<div class="search-empty">Search unavailable offline</div>'
+      }
+    }
+
+    let searchTimer = 0
+    this._els.placeSearch.addEventListener('input', () => {
+      clearTimeout(searchTimer)
+      searchTimer = setTimeout(() => runSearch(false), 320)
+    })
+    this._els.placeSearch.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        clearTimeout(searchTimer)
+        runSearch(true)
+      }
+    })
+    this._els.placeSearchBtn.addEventListener('click', () => {
+      clearTimeout(searchTimer)
+      runSearch(true)
+    })
+    this._els.searchResults.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-search-idx]')
+      if (!btn) return
+      const place = this._lastSearchResults?.[Number(btn.dataset.searchIdx)]
+      if (place) {
+        this.cameraRig.flyToPlace(place)
+        this._els.searchResults.innerHTML = ''
+        this._els.placeSearch.value = `${place.name}, ${place.country}`
+        this.refresh(true)
+      }
+    })
+
+    // Weather presets (Live / Clear / Clouds / Storm & Lightning)
+    this._els.weatherPresets.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-weather-preset]')
+      if (!btn) return
+      const weatherSim = this.kernel.getSubsystem('weather')
+      weatherSim?.setWeatherPreset?.(btn.dataset.weatherPreset)
       this.refresh(true)
     })
 
@@ -435,6 +531,14 @@ export class Hud {
       ? '⏸ Pause Continental Drift'
       : '▶ Play Continental Drift'
     this._els.eraDriftBtn.classList.toggle('active', ws.planet.eraDriftPlaying)
+
+    // Weather presets sync
+    if (this._els.weatherPresets) {
+      const activePreset = this.kernel.getSubsystem('weather')?.getWeatherPreset?.() || 'live'
+      for (const btn of this._els.weatherPresets.querySelectorAll('[data-weather-preset]')) {
+        btn.classList.toggle('active', btn.dataset.weatherPreset === activePreset)
+      }
+    }
 
     // Vision Lens buttons sync
     if (this._els.lensSelector) {

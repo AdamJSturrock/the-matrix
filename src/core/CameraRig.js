@@ -308,6 +308,66 @@ export class CameraRig {
     this.targetLonDeg = ((this.targetLonDeg + dLon + 540) % 360) - 180
   }
 
+  /**
+   * Search ANY real place on Earth (Open-Meteo Geocoding API, zero API keys!) and fly directly to it.
+   */
+  async searchPlaces(query) {
+    const q = String(query || '').trim()
+    if (q.length < 2) return []
+    const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=en&format=json`
+    const res = await fetch(url, { mode: 'cors', credentials: 'omit' })
+    if (!res.ok) return []
+    const json = await res.json()
+    return (json?.results || []).map((r) => ({
+      name: r.name,
+      admin1: r.admin1 || '',
+      country: r.country || r.country_code || '',
+      latDeg: Number(r.latitude),
+      lonDeg: Number(r.longitude),
+      elevation: Number(r.elevation) || 0,
+      population: Number(r.population) || 0,
+    }))
+  }
+
+  flyToPlace(place, immediate = false) {
+    if (!place || !Number.isFinite(place.latDeg) || !Number.isFinite(place.lonDeg)) return
+    const ws = this.kernel.worldState
+    ws.planet.mode = 'real-earth'
+    this.setRideAlong(null, false)
+    this.activeDestination = `place:${place.name}`
+    this.activePreset = 'sky'
+
+    // Set sunlit local midday UTC for the destination longitude so it's vividly lit on arrival!
+    const middayUtc = ((12.5 - place.lonDeg / 15) % 24 + 24) % 24
+    const d = new Date(ws.simDate.getTime())
+    d.setUTCHours(Math.floor(middayUtc), Math.round((middayUtc % 1) * 60), 0, 0)
+    ws.simDate = d
+
+    const groundElev = Math.max(0, place.elevation || 0)
+    const viewAlt = groundElev > 1200 ? groundElev + 1_900 : groundElev + 1_150
+
+    this.targetLatDeg = clamp(place.latDeg, -85, 85)
+    this.targetLonDeg = ((place.lonDeg + 540) % 360) - 180
+    this.targetAltitude = clamp(viewAlt, 120, 24_000_000)
+    this.targetYaw = 0.35
+    this.targetPitch = -0.34
+
+    if (immediate) {
+      this.latDeg = this.targetLatDeg
+      this.lonDeg = this.targetLonDeg
+      this.altitude = this.targetAltitude
+      this.yaw = this.targetYaw
+      this.pitch = this.targetPitch
+    }
+
+    // Automatically refresh live real-world Open-Meteo weather for the new location!
+    const weatherSim = this.kernel.getSubsystem('weather')
+    if (weatherSim && weatherSim.getWeatherPreset?.() === 'live') {
+      weatherSim.fetchLiveWeather(this.targetLatDeg, this.targetLonDeg).catch(() => {})
+    }
+    this.kernel.events.emit('camera:destinationChanged', { destId: this.activeDestination, place })
+  }
+
   flyToDestination(destId, immediate = false) {
     const dest = REAL_EARTH_DESTINATIONS.find((d) => d.id === destId)
     if (!dest) return

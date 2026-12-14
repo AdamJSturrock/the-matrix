@@ -67,6 +67,18 @@ async function bootstrap() {
     setLens(lensId) {
       return hud.setLens(lensId)
     },
+    async searchAndFly(query, immediate = true) {
+      const results = await cameraRig.searchPlaces(query)
+      if (!results.length) return null
+      cameraRig.flyToPlace(results[0], immediate)
+      hud.refresh(true)
+      return results[0]
+    },
+    setWeatherPreset(presetId) {
+      kernel.getSubsystem('weather')?.setWeatherPreset?.(presetId)
+      hud.refresh(true)
+      return presetId
+    },
     flyToDestination(destId, immediate = false) {
       kernel.worldState.planet.mode = 'real-earth'
       cameraRig.flyToDestination(destId, immediate)
