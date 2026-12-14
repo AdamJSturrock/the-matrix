@@ -10,6 +10,82 @@ import {
 } from './constants.js'
 
 /**
+ * Iconic Real Earth destinations with live satellite imagery, 3D Terrarium DEMs, & OpenFreeMap 3D Cities!
+ */
+export const REAL_EARTH_DESTINATIONS = [
+  {
+    id: 'san-francisco',
+    label: 'San Francisco',
+    latDeg: 37.785,
+    lonDeg: -122.392,
+    altitude: 1_250,
+    yaw: 0.72,
+    pitch: -0.34,
+    utcHours: 19.5,
+  },
+  {
+    id: 'manhattan',
+    label: 'Manhattan NYC',
+    latDeg: 40.706,
+    lonDeg: -74.022,
+    altitude: 1_150,
+    yaw: -0.58,
+    pitch: -0.32,
+    utcHours: 16.5,
+  },
+  {
+    id: 'swiss-alps',
+    label: 'Swiss Alps',
+    latDeg: 45.955,
+    lonDeg: 7.725,
+    altitude: 5_200,
+    yaw: 1.05,
+    pitch: -0.28,
+    utcHours: 11.5,
+  },
+  {
+    id: 'grand-canyon',
+    label: 'Grand Canyon',
+    latDeg: 36.065,
+    lonDeg: -112.142,
+    altitude: 3_400,
+    yaw: -0.32,
+    pitch: -0.32,
+    utcHours: 18.5,
+  },
+  {
+    id: 'tokyo',
+    label: 'Tokyo',
+    latDeg: 35.652,
+    lonDeg: 139.756,
+    altitude: 1_100,
+    yaw: 0.28,
+    pitch: -0.34,
+    utcHours: 3.0,
+  },
+  {
+    id: 'london',
+    label: 'London',
+    latDeg: 51.503,
+    lonDeg: -0.098,
+    altitude: 980,
+    yaw: -1.15,
+    pitch: -0.32,
+    utcHours: 12.0,
+  },
+  {
+    id: 'everest',
+    label: 'Mt. Everest',
+    latDeg: 27.935,
+    lonDeg: 86.905,
+    altitude: 10_600,
+    yaw: -0.22,
+    pitch: -0.24,
+    utcHours: 6.0,
+  },
+]
+
+/**
  * Seamless Earth-to-Street camera presets spanning 7 orders of magnitude:
  *   1.7 m Street -> 140 m Valley -> 3.8 km Sky -> 420 km LEO -> 12,500 km Orbit
  */
@@ -99,7 +175,8 @@ export class CameraRig {
     this.targetYaw = this.yaw
     this.targetPitch = this.pitch
 
-    this.activePreset = 'valley'
+    this.activePreset = 'sky'
+    this.activeDestination = 'san-francisco'
     this.rideAlongId = null
     this.rideAlongYawOffset = 0.45
     this.rideAlongPitchOffset = -0.22
@@ -114,7 +191,11 @@ export class CameraRig {
     this._upVec = new THREE.Vector3()
 
     this._bindEvents()
-    this.applyPreset('valley', true)
+    if (kernel.worldState.planet.mode === 'real-earth') {
+      this.flyToDestination('san-francisco', true)
+    } else {
+      this.applyPreset('valley', true)
+    }
   }
 
   _bindEvents() {
@@ -227,31 +308,70 @@ export class CameraRig {
     this.targetLonDeg = ((this.targetLonDeg + dLon + 540) % 360) - 180
   }
 
+  flyToDestination(destId, immediate = false) {
+    const dest = REAL_EARTH_DESTINATIONS.find((d) => d.id === destId)
+    if (!dest) return
+    this.setRideAlong(null, false)
+    this.activeDestination = dest.id
+    this.activePreset = 'sky'
+
+    // Set sunlit local midday UTC when jumping across time zones so destination is vividly illuminated!
+    if (dest.utcHours !== undefined) {
+      const ws = this.kernel.worldState
+      const d = new Date(ws.simDate.getTime())
+      const wholeHr = Math.floor(dest.utcHours)
+      const mins = Math.round((dest.utcHours - wholeHr) * 60)
+      d.setUTCHours(wholeHr, mins, 0, 0)
+      ws.simDate = d
+    }
+
+    this.targetLatDeg = dest.latDeg
+    this.targetLonDeg = dest.lonDeg
+    this.targetAltitude = dest.altitude
+    this.targetYaw = dest.yaw
+    this.targetPitch = dest.pitch
+
+    if (immediate) {
+      this.latDeg = dest.latDeg
+      this.lonDeg = dest.lonDeg
+      this.altitude = dest.altitude
+      this.yaw = dest.yaw
+      this.pitch = dest.pitch
+    }
+    this.kernel.events.emit('camera:destinationChanged', { destId: dest.id })
+  }
+
   applyPreset(presetId, immediate = false) {
     const preset = CAMERA_PRESETS[presetId]
     if (!preset) return
     this.setRideAlong(null, false)
     this.activePreset = presetId
 
-    const anchor = this.kernel.worldState.anchor
-    let latDeg = anchor.latDeg
-    let lonDeg = anchor.lonDeg
+    const ws = this.kernel.worldState
+    const isReal = ws.planet.mode === 'real-earth'
+    const anchor = ws.anchor
+    const dest = REAL_EARTH_DESTINATIONS.find((d) => d.id === this.activeDestination)
+    let latDeg = isReal && dest ? dest.latDeg : anchor.latDeg
+    let lonDeg = isReal && dest ? dest.lonDeg : anchor.lonDeg
     let altitude = preset.altitude
 
-    if (preset.localX !== undefined || preset.localZ !== undefined) {
+    if (!isReal && (preset.localX !== undefined || preset.localZ !== undefined)) {
       const lx = preset.localX ?? 0
       const lz = preset.localZ ?? 0
       const groundH = preset.aboveTerrain
-        ? Math.max(0, this.kernel.worldState.planet.sampleLocalHeight(lx, lz))
+        ? Math.max(0, ws.planet.sampleLocalHeight(lx, lz))
         : 0
       altitude = groundH + preset.altitude
       const ecef = this.anchorFrame.localMetersToECEF(lx, altitude, lz)
       const geo = ecefToLatLonAlt(ecef)
       latDeg = geo.latDeg
       lonDeg = geo.lonDeg
+    } else if (isReal && preset.aboveTerrain) {
+      const surfH = Math.max(0, ws.planet.sampleRealElevation ? ws.planet.sampleRealElevation(latDeg, lonDeg) : 0)
+      altitude = surfH + Math.max(preset.altitude, presetId === 'street' ? 12 : preset.altitude)
     } else {
-      latDeg = anchor.latDeg + (preset.latOffsetDeg ?? 0)
-      lonDeg = anchor.lonDeg + (preset.lonOffsetDeg ?? 0)
+      latDeg = latDeg + (preset.latOffsetDeg ?? 0)
+      lonDeg = lonDeg + (preset.lonOffsetDeg ?? 0)
     }
 
     this.targetLatDeg = latDeg
@@ -477,6 +597,7 @@ export class CameraRig {
     ws.camera.lonDeg = this.lonDeg
     ws.camera.altitude = this.altitude
     ws.camera.ecef = camECEF
+    ws.camera.lookDirECEF = lookDirECEF
     ws.camera.localPos = localPos
     ws.camera.preset = this.activePreset
     ws.camera.rideAlongId = this.rideAlongId

@@ -15,9 +15,10 @@ import {
   vec4,
 } from 'three/tsl'
 import { Subsystem } from '../../core/Subsystem.js'
-import { ATMO_RADIUS_RATIO, DEFAULT_ANCHOR, R_EARTH, createAnchorFrame } from '../../core/constants.js'
+import { ATMO_RADIUS_RATIO, DEFAULT_ANCHOR, R_EARTH, createAnchorFrame, ecefToLatLonAlt } from '../../core/constants.js'
 import { createSphericalTerrainField } from './SphericalTerrainField.js'
 import { CubesphereQuadtree } from './CubesphereQuadtree.js'
+import { RealEarthQuadtree } from './RealEarthQuadtree.js'
 
 // Active spherical field singleton so legacy imports of `sampleLocalTerrainHeight(x, z)`
 // always sample the exact same 3D spherical planet as the Cubesphere Quadtree!
@@ -52,6 +53,7 @@ export class PlanetSystem extends Subsystem {
     this._elevationTileProviders = []
     this._field = null
     this._quadtree = null
+    this._realEarth = null
     this._atmoMesh = null
     this._skyDome = null
 
@@ -89,16 +91,41 @@ export class PlanetSystem extends Subsystem {
       detailLevel: 15,
     }
 
-    worldState.planet.sampleLocalHeight = (x, z) =>
-      this._field.sampleLocalHeight(x, z, activeFieldOpts)
-    worldState.planet.sampleElevationECEF = (ux, uy, uz, detailLevel = 15) =>
-      this._field.sampleElevationMeters(ux, uy, uz, {
+    worldState.planet.sampleRealElevation = (latDeg, lonDeg) =>
+      this._realEarth ? this._realEarth.sampleRealElevation(latDeg, lonDeg) : 0
+
+    worldState.planet.sampleLocalHeight = (x, z) => {
+      if (worldState.planet.mode === 'real-earth' && this._realEarth) {
+        const ecef = anchorFrame.localMetersToECEF(x, 0, z)
+        const geo = ecefToLatLonAlt(ecef)
+        return this._realEarth.sampleRealElevation(geo.latDeg, geo.lonDeg)
+      }
+      return this._field.sampleLocalHeight(x, z, activeFieldOpts)
+    }
+    worldState.planet.sampleElevationECEF = (ux, uy, uz, detailLevel = 15) => {
+      if (worldState.planet.mode === 'real-earth' && this._realEarth) {
+        const geo = ecefToLatLonAlt({ x: ux * R_EARTH, y: uy * R_EARTH, z: uz * R_EARTH })
+        return this._realEarth.sampleRealElevation(geo.latDeg, geo.lonDeg)
+      }
+      return this._field.sampleElevationMeters(ux, uy, uz, {
         mode: worldState.planet.mode,
         eraMa: worldState.planet.eraMa,
         detailLevel,
       })
+    }
 
-    // True 6-Face Cubesphere Quadtree (added directly to scene at origin (0,0,0) for exact Float64 RTE!)
+    // 1. LIVE Real Earth Quadtree (Esri World_Imagery + EOX + AWS Terrarium DEM + NASA VIIRS Night Lights!)
+    this._realEarth = new RealEarthQuadtree({
+      parent: scene,
+      anchorFrame,
+      minZoom: 2,
+      maxZoom: 15,
+      gridRes: 24,
+      maxConcurrentFetches: 24,
+      maxCacheSize: 420,
+    })
+
+    // 2. True 6-Face Procedural Tectonic Cubesphere Quadtree (0..540 Ma continental drift!)
     this._quadtree = new CubesphereQuadtree({
       parent: scene,
       anchorFrame,
@@ -111,8 +138,12 @@ export class PlanetSystem extends Subsystem {
       maxCacheSize: 480,
     })
 
-    // Pre-warm initial quadtree leaves around the starting camera pose so Frame 1 is sharp immediately
-    this._quadtree.update(worldState)
+    // Pre-warm active planet engine on Frame 1
+    const isRealInit = worldState.planet.mode === 'real-earth'
+    this._realEarth.setVisible(isRealInit)
+    this._quadtree.group.visible = !isRealInit
+    if (isRealInit) this._realEarth.update(worldState)
+    else this._quadtree.update(worldState)
 
     // Physical unit-sphere Rayleigh atmosphere shell (LEO & Orbit limb) + Ground-to-Stratosphere Sky Dome
     this._buildRayleighAtmosphere(roots.planetRoot)
@@ -232,8 +263,15 @@ export class PlanetSystem extends Subsystem {
       detailLevel: 15,
     }
 
-    // Update the true 6-Face Cubesphere Quadtree (Terrain + Spherical Tidal Ocean)
-    this._quadtree.update(ws)
+    // Switch seamlessly between Live Real Earth Streaming & Procedural Tectonic Cubesphere!
+    const isReal = ws.planet.mode === 'real-earth'
+    this._realEarth.setVisible(isReal)
+    this._quadtree.group.visible = !isReal
+    if (isReal) {
+      this._realEarth.update(ws)
+    } else {
+      this._quadtree.update(ws)
+    }
 
     // Sync Atmosphere & Ground-to-Space Sky Dome uniforms
     const s = ws.astronomy.sunDirECEF
@@ -265,11 +303,22 @@ export class PlanetSystem extends Subsystem {
   getTelemetry() {
     const p = this.ctx?.worldState.planet
     const t = this.ctx?.worldState.toggles
-    const st = this._quadtree?.stats
     if (!p || !t) return {}
+    if (p.mode === 'real-earth') {
+      const rst = this._realEarth?.stats
+      return {
+        Mode: 'Real Earth (Live)',
+        Imagery: 'Esri + NASA VIIRS',
+        Tiles: rst ? `${rst.activeTiles} active (z${rst.maxZoomActive})` : '--',
+        '3D DEMs': rst ? `${rst.demTilesReady} Terrarium` : '--',
+        Stream: rst?.streaming > 0 ? `${rst.streaming} fetching` : 'Synced',
+        Ocean: t.water ? 'Real Sea + Tides' : 'Dry Bathymetry',
+      }
+    }
+    const st = this._quadtree?.stats
     return {
-      Mode: p.mode === 'real-earth' ? 'Real Earth' : 'Procedural Tectonic',
-      'Geo Era': p.mode === 'procedural' ? `${p.eraMa.toFixed(0)} Ma` : 'Present (0 Ma)',
+      Mode: 'Procedural Tectonic',
+      'Geo Era': `${p.eraMa.toFixed(0)} Ma`,
       Quadtree: st ? `${st.activeLeaves} leaves (L${st.maxActiveLevel})` : '--',
       'Ocean Shell': t.water ? `${st?.oceanLeaves ?? 0} wet` : 'Dry Crust',
       Atmosphere: t.atmosphere ? 'Rayleigh 1.03R' : 'Off',
@@ -277,6 +326,7 @@ export class PlanetSystem extends Subsystem {
   }
 
   dispose() {
+    this._realEarth?.dispose()
     this._quadtree?.dispose()
     for (const m of [this._atmoMesh, this._skyDome]) {
       m?.geometry.dispose()

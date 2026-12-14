@@ -105,6 +105,7 @@ export class SimulationKernel {
       // Feature toggles controlled from HUD or scripts
       toggles: {
         water: true,
+        cities: true,
         atmosphere: true,
         clouds: true,
         telemetry: true,
@@ -118,12 +119,13 @@ export class SimulationKernel {
 
       // Planet configuration shared across subsystems
       planet: {
-        mode: 'procedural', // 'procedural' | 'real-earth'
+        mode: 'real-earth', // 'real-earth' | 'procedural'
         eraMa: 0, // 0 Ma (Present) -> 540 Ma (Cambrian)
         eraDriftPlaying: false,
         eraDriftSpeedMaPerSec: 6.5,
         radius: R_EARTH,
         sampleLocalHeight: () => 0, // Populated by PlanetSystem
+        sampleRealElevation: () => 0, // Populated by PlanetSystem (Terrarium DEM)
       },
 
       // Domain blackboards populated by their owning subsystems
@@ -265,6 +267,8 @@ export class SimulationKernel {
     this.roots.planetRoot.quaternion.copy(af.ecefToSceneQuat)
 
     // Local 6 km valley/street root anchored at anchorECEF relative to camera in Float64
+    // Shown in Procedural Tectonic mode so procedural flora/trees never float over Real Earth cities!
+    this.roots.localRoot.visible = this.worldState.planet.mode === 'procedural'
     af.ecefToCameraRel(af.anchorECEF, camECEF, this.roots.localRoot.position)
 
     // Sky & telemetry roots stay centered on camera

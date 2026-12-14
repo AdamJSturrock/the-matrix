@@ -7,6 +7,7 @@ import { Hud } from './ui/Hud.js'
 import { AstronomySim } from './sim/astronomy/AstronomySim.js'
 import { PlanetSystem } from './sim/planet/PlanetSystem.js'
 import { WeatherSim } from './sim/weather/WeatherSim.js'
+import { RealCitySystem } from './sim/city/RealCitySystem.js'
 import { HorizonGrassSystem } from './sim/flora/HorizonGrassSystem.js'
 import { WeedsHabitats } from './sim/flora/WeedsHabitats.js'
 import { ProcForest } from './sim/flora/ProcForest.js'
@@ -44,6 +45,7 @@ async function bootstrap() {
     .register(new AstronomySim())
     .register(new PlanetSystem())
     .register(new WeatherSim())
+    .register(new RealCitySystem())
     .register(new HorizonGrassSystem())
     .register(new WeedsHabitats())
     .register(new ProcForest())
@@ -64,6 +66,17 @@ async function bootstrap() {
     THREE,
     setLens(lensId) {
       return hud.setLens(lensId)
+    },
+    flyToDestination(destId, immediate = false) {
+      kernel.worldState.planet.mode = 'real-earth'
+      cameraRig.flyToDestination(destId, immediate)
+      hud.refresh(true)
+      return {
+        destination: cameraRig.activeDestination,
+        latDeg: cameraRig.targetLatDeg,
+        lonDeg: cameraRig.targetLonDeg,
+        altitude: cameraRig.targetAltitude,
+      }
     },
     flyTo(target) {
       cameraRig.flyTo(target)

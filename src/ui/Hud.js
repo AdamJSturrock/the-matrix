@@ -1,8 +1,9 @@
-import { CAMERA_PRESETS } from '../core/CameraRig.js'
+import { CAMERA_PRESETS, REAL_EARTH_DESTINATIONS } from '../core/CameraRig.js'
 import { formatAltitude, formatLatLon } from '../core/constants.js'
 
 const LAYER_TOGGLES = [
   { key: 'water', label: 'Water' },
+  { key: 'cities', label: '3D Cities' },
   { key: 'atmosphere', label: 'Atmosphere' },
   { key: 'clouds', label: 'Clouds' },
   { key: 'telemetry', label: 'Telemetry' },
@@ -128,11 +129,16 @@ export class Hud {
 
           <div class="control-block">
             <div class="section-title">
-              <span>Planet &amp; Tectonics</span>
+              <span>Planet &amp; Destinations</span>
             </div>
             <div class="btn-group" style="margin-bottom:8px;">
-              <button class="btn active" data-planet-mode="procedural">Procedural Tectonic</button>
-              <button class="btn" data-planet-mode="real-earth">Real Earth</button>
+              <button class="btn active" data-planet-mode="real-earth">Real Earth</button>
+              <button class="btn" data-planet-mode="procedural">Procedural Tectonic</button>
+            </div>
+            <div class="btn-group" style="margin-bottom:8px;" data-el="destList">
+              ${REAL_EARTH_DESTINATIONS.map(
+                (d) => `<button class="btn" data-dest="${d.id}">${d.label}</button>`,
+              ).join('')}
             </div>
             <div class="control-row">
               <span>Geological Era</span>
@@ -247,6 +253,12 @@ export class Hud {
       if (modeBtn) {
         ws.planet.mode = modeBtn.dataset.planetMode
         this.kernel.events.emit('planet:modeChanged', { mode: ws.planet.mode })
+        this.refresh(true)
+      }
+      const destBtn = e.target.closest('[data-dest]')
+      if (destBtn) {
+        ws.planet.mode = 'real-earth'
+        this.cameraRig.flyToDestination(destBtn.dataset.dest)
         this.refresh(true)
       }
     })
@@ -404,6 +416,14 @@ export class Hud {
     // Planet & geological era sync
     for (const btn of this.rootEl.querySelectorAll('[data-planet-mode]')) {
       btn.classList.toggle('active', btn.dataset.planetMode === ws.planet.mode)
+    }
+    if (this._els.destList) {
+      for (const btn of this._els.destList.querySelectorAll('[data-dest]')) {
+        btn.classList.toggle(
+          'active',
+          ws.planet.mode === 'real-earth' && btn.dataset.dest === this.cameraRig.activeDestination,
+        )
+      }
     }
     if (document.activeElement !== this._els.eraSlider) {
       this._els.eraSlider.value = String(Math.round(ws.planet.eraMa))
