@@ -18,6 +18,7 @@ import {
   uniform,
   uv,
   varying,
+  vec2,
   vec3,
   vec4,
 } from 'three/tsl'
@@ -511,6 +512,7 @@ export class RealEarthQuadtree {
 
     const bathyUv = vUv.mul(uDemUvTransform.zw).add(uDemUvTransform.xy)
     const satRgb = texture(satTex, vUv).rgb
+    const nightSample = texture(activeNightTex, vUv).rgb
     const bathySample = texture(activeBathyTex, bathyUv)
     const camDist = positionWorld.length()
     const wPos = positionWorld.add(this._uCamOffsetMod)
@@ -537,6 +539,9 @@ export class RealEarthQuadtree {
       windSpeed: this._uWindSpeed,
       tideMeters: this._uTideMeters,
       waterVisible: this._uWaterVisible,
+      nightRgb: nightSample,
+      sampleNightRefl: (reflUvOffset) =>
+        texture(activeNightTex, clamp(vUv.add(reflUvOffset), vec2(0.002, 0.002), vec2(0.998, 0.998))).rgb,
     })
 
     // Compute micro-PBR land detail ONCE and share across colorNode & roughnessNode
@@ -578,16 +583,20 @@ export class RealEarthQuadtree {
       const landSkyFill = satRgb.mul(dayLit.mul(0.36).add(0.025))
 
       // REAL NASA VIIRS Black Marble city lights on Earth's night side!
-      const viirsSample = texture(activeNightTex, vUv).rgb
-      const viirsLuma = dot(viirsSample, vec3(0.3, 0.59, 0.11))
+      const viirsLuma = dot(nightSample, vec3(0.3, 0.59, 0.11))
       const cityGlow = vec3(1.0, 0.76, 0.4).mul(pow(viirsLuma, 0.78)).mul(nightMask).mul(2.35)
+      // At low altitude (<35 km), damp static un-rippled VIIRS coastal bleed on water so animated shimmering cityWaterRefl leads
+      const lowAltWaterRefl = float(1.0).sub(smoothstep(16000.0, 35000.0, this._uCamAlt))
+      const staticCityWaterDamp = float(1.0).sub(ocean.waterMask.mul(lowAltWaterRefl).mul(0.72))
 
       // Softened natural ISS-style twilight terminator band along Earth's curved horizon from LEO & Orbit
       const spaceVis = smoothstep(18000.0, 95000.0, this._uCamAlt)
       const twiBand = pow(clamp(float(1.0).sub(ndl.sub(0.02).abs().div(0.26)), 0.0, 1.0), 1.65)
       const twiGlow = vec3(0.92, 0.34, 0.1).mul(twiBand).mul(spaceVis).mul(0.11)
 
-      return mix(landSkyFill, ocean.emissive, ocean.waterMask).add(cityGlow).add(twiGlow)
+      return mix(landSkyFill, ocean.emissive, ocean.waterMask)
+        .add(cityGlow.mul(staticCityWaterDamp))
+        .add(twiGlow)
     })()
 
     return mat

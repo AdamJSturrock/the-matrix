@@ -21,6 +21,7 @@ import { AudioSim } from './sim/audio/AudioSim.js'
 const VALID_PRESETS = new Set(['street', 'valley', 'sky', 'leo', 'orbit'])
 const VALID_LENSES = new Set(['daylight', 'flir', 'nvg', 'radar'])
 const VALID_WEATHER = new Set(['live', 'clear', 'clouds', 'storm'])
+const VALID_TRAVERSAL_MODES = new Set(['free', 'walk', 'drive', 'flight', 'fly'])
 const URL_TOGGLE_DEFAULTS = {
   water: true,
   cities: true,
@@ -93,6 +94,11 @@ function applyUrlState(kernel, cameraRig, search = window.location.search) {
     ws.visionLens = lens
   }
 
+  const mode = params.get('mode')?.trim().toLowerCase()
+  if (mode && VALID_TRAVERSAL_MODES.has(mode)) {
+    cameraRig.setTraversalMode(mode, false)
+  }
+
   const weather = params.get('weather')?.trim().toLowerCase()
   if (weather && VALID_WEATHER.has(weather)) {
     kernel.getSubsystem('weather')?.setWeatherPreset?.(weather)
@@ -123,6 +129,9 @@ function buildShareUrl(kernel, cameraRig) {
   params.set('alt', String(Math.max(1, Math.round(alt))))
   params.set('lens', lens)
   params.set('weather', weather)
+  if (cameraRig.traversalMode && cameraRig.traversalMode !== 'free') {
+    params.set('mode', cameraRig.traversalMode)
+  }
 
   if (ws.timeMode !== 'live' && ws.simDate instanceof Date && !Number.isNaN(ws.simDate.getTime())) {
     params.set('date', ws.simDate.toISOString().replace(/\.\d{3}Z$/, 'Z'))
@@ -218,6 +227,15 @@ async function bootstrap() {
     setLens(lensId) {
       return hud.setLens(lensId)
     },
+    setTraversalMode(mode) {
+      const next = cameraRig.setTraversalMode(mode)
+      hud.refresh(true)
+      hud.updateMinimap(true)
+      return next
+    },
+    toggleMinimap(visible) {
+      return visible === undefined ? hud.toggleMinimap() : hud.setMinimapVisible(visible)
+    },
     async searchAndFly(query, immediate = true) {
       const results = await cameraRig.searchPlaces(query)
       if (!results.length) return null
@@ -302,6 +320,9 @@ async function bootstrap() {
         camera: {
           preset: ws.camera.preset,
           rideAlongId: ws.camera.rideAlongId,
+          traversalMode: ws.camera.traversalMode ?? cameraRig.traversalMode,
+          speedMs: ws.camera.speedMs ?? cameraRig.speedMs,
+          headingDeg: ws.camera.headingDeg ?? cameraRig.headingDeg,
           latDeg: ws.camera.latDeg,
           lonDeg: ws.camera.lonDeg,
           altitude: ws.camera.altitude,
@@ -358,6 +379,7 @@ async function bootstrap() {
     },
     () => {
       hud.refresh(false)
+      hud.updateMinimap(false)
     },
   )
 }

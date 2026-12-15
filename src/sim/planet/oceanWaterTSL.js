@@ -153,9 +153,10 @@ const valueNoise2PeriodicGrad = Fn(([p, period]) => {
  *  - Per-pixel 256x256 bathymetry water mask + Esri coastal harbor/pier refinement
  *  - Beer-Lambert bathymetric coloring (turquoise reefs -> cerulean shelf -> unified sapphire abyss)
  *  - True spherical orthonormal tangent frame `(T, B, N)` from `nWorld` (global accuracy, zero `(0,1,0)` bug!)
- *  - 3-octave live-wind animated periodic waves with analytic gradients (fades cleanly with distance/altitude)
+ *  - 2-octave live-wind animated periodic waves with analytic gradients (fades cleanly with distance/altitude)
  *  - Animated breaking coastal surf foam + storm whitecaps (`windSpeed > 8.5 m/s`)
  *  - Physical Schlick Fresnel sky/sunset/night reflection + Cox-Munk solar sun-glitter
+ *  - Animated wave-streaked night-city skyline reflections + subtle daytime urban shoreline occlusion
  *
  * Returns `{ waterMask, color, roughness, emissive }` TSL nodes.
  */
@@ -175,6 +176,9 @@ export function evaluateOceanWaterTSL({
   windSpeed,
   tideMeters = float(0.0),
   waterVisible = float(1.0),
+  nightRgb = vec3(0.0, 0.0, 0.0),
+  nightReflRgb = vec3(0.0, 0.0, 0.0),
+  sampleNightRefl = null,
 }) {
   // 1. Per-pixel 256x256 water mask with subtle Esri coastal refinement for harbors, piers & bays
   const rawSeaMask = bathySample.b
@@ -337,20 +341,99 @@ export function evaluateOceanWaterTSL({
     .mul(dayLit)
     .mul(foamDamp)
 
+  // 7. Animated Night-City Shoreline Reflections + Subtle Daytime Urban Waterfront Occlusion
+  // Reuses oct1/oct2/grad2 (ZERO extra noise octaves -> stays 60-120 FPS!)
+  const viewTan = vec2(dot(V, T), dot(V, B))
+  const reflUvOffset = clamp(
+    grad2.mul(vec2(0.055, 0.095)).add(viewTan.mul(0.018)),
+    vec2(-0.06, -0.06),
+    vec2(0.06, 0.06),
+  )
+  const activeNightRefl = sampleNightRefl ? sampleNightRefl(reflUvOffset) : nightReflRgb
+
+  const nightMask = smoothstep(0.10, -0.14, ndl)
+  const baseNightLuma = dot(nightRgb, vec3(0.3, 0.59, 0.11))
+  const reflNightLuma = dot(activeNightRefl, vec3(0.3, 0.59, 0.11))
+  const cityLightSignal = max(reflNightLuma, baseNightLuma.mul(0.85))
+  const cityLightBoost = pow(clamp(cityLightSignal, 0.0, 1.0), 0.72)
+
+  // Active on nearshore bays, harbors, rivers & canals (surfZone01 > 0.05 or depthShelf < 55 m, below 35 km alt)
+  const cityReflAltFade = float(1.0).sub(smoothstep(16000.0, 35000.0, camAlt))
+  const nearshoreDepthMask = float(1.0).sub(smoothstep(18.0, 55.0, depthShelf))
+  const nearshoreSurfMask = smoothstep(0.05, 0.28, surfZone01)
+  const nearshoreMask = max(nearshoreDepthMask, nearshoreSurfMask)
+
+  // Shimmering vertical/wave-streaked golden-amber & cool-white skyline reflections
+  const viewTanLen = max(float(0.001), length(viewTan))
+  const waveTilt = dot(grad2, viewTan.div(viewTanLen))
+  const streakWave = sin(
+    oct1.x.mul(10.0).add(oct2.x.mul(16.0)).sub(time.mul(2.8)),
+  )
+    .mul(0.5)
+    .add(0.5)
+  const waveSparkle = pow(
+    clamp(
+      oct2.x.mul(0.62).add(streakWave.mul(0.38)).add(abs(waveTilt).mul(1.85)),
+      0.0,
+      1.0,
+    ),
+    2.5,
+  )
+  const shimmerFactor = mix(float(0.36), float(1.70), waveSparkle)
+
+  const warmAmberCol = vec3(1.0, 0.68, 0.28)
+  const coolWhiteCol = vec3(0.86, 0.93, 1.0)
+  const coolMix = clamp(
+    smoothstep(0.50, 0.90, oct1.x.mul(0.55).add(waveSparkle.mul(0.45)))
+      .mul(0.48)
+      .add(smoothstep(0.55, 0.95, cityLightSignal).mul(0.24)),
+    0.0,
+    0.62,
+  )
+  const cityReflTint = mix(warmAmberCol, coolWhiteCol, coolMix)
+  const fresnelCity = mix(float(0.22), float(1.0), clamp(fresnel.mul(1.85), 0.0, 1.0))
+
+  const cityWaterRefl = cityReflTint
+    .mul(cityLightBoost)
+    .mul(shimmerFactor)
+    .mul(fresnelCity)
+    .mul(nearshoreMask)
+    .mul(cityReflAltFade)
+    .mul(nightMask)
+    .mul(foamDamp)
+    .mul(1.9)
+
+  // Subtle daytime coastal water darkening/occlusion along busy urban shorelines (depthShelf < 8 m)
+  const urbanShoreAltFade = float(1.0).sub(smoothstep(6000.0, 22000.0, camAlt))
+  const shallowShoreMask = float(1.0).sub(smoothstep(1.5, 8.0, depthShelf))
+  const urbanProxy = clamp(
+    pow(clamp(baseNightLuma.add(reflNightLuma.mul(0.5)), 0.0, 1.0), 0.65).mul(1.35),
+    0.0,
+    1.0,
+  )
+  const urbanShoreAO = shallowShoreMask
+    .mul(mix(float(0.06), float(0.28), urbanProxy))
+    .mul(dayLit)
+    .mul(urbanShoreAltFade)
+    .mul(foamDamp)
+  const shadedOceanBase = oceanBaseCol.mul(float(1.0).sub(urbanShoreAO))
+
   // Final blended ocean PBR albedo, roughness & emissive sky-fill/reflection/glitter
-  const waterWithFoam = mix(oceanBaseCol, foamCol, totalFoam)
+  const waterWithFoam = mix(shadedOceanBase, foamCol, totalFoam)
   const color = mix(waterWithFoam, reflSkyCol, fresnel.mul(0.28).mul(foamDamp))
 
   const windRough = mix(float(0.10), float(0.26), windNorm)
   const baseRough = mix(windRough, float(0.24), smoothstep(15000.0, 90000.0, camAlt))
-  const roughness = mix(baseRough, float(0.68), totalFoam)
+  const urbanGlassFactor = shallowShoreMask.mul(urbanProxy).mul(urbanShoreAltFade).mul(foamDamp)
+  const shelteredRough = mix(baseRough, baseRough.mul(0.76), urbanGlassFactor)
+  const roughness = mix(shelteredRough, float(0.68), totalFoam)
 
   const oceanSkyFill = waterWithFoam.mul(dayLit.mul(0.32).add(0.02))
   const skyRefl = reflSkyCol
     .mul(fresnel)
     .mul(mix(float(0.16), float(0.64), dayLit))
     .mul(foamDamp)
-  const emissive = oceanSkyFill.add(skyRefl).add(sunGlint)
+  const emissive = oceanSkyFill.add(skyRefl).add(sunGlint).add(cityWaterRefl)
 
   return { waterMask, color, roughness, emissive }
 }

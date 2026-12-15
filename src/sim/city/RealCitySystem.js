@@ -35,7 +35,15 @@ import { PbfReader } from 'pbf'
 import { VectorTile, classifyRings } from '@mapbox/vector-tile'
 import { Earcut } from 'three/src/extras/Earcut.js'
 import { Subsystem } from '../../core/Subsystem.js'
-import { DEG2RAD, R_EARTH, TAU, clamp as clampJS, fbm2D, latLonAltToECEF } from '../../core/constants.js'
+import {
+  DEG2RAD,
+  R_EARTH,
+  TAU,
+  clamp as clampJS,
+  computeENUBasis,
+  fbm2D,
+  latLonAltToECEF,
+} from '../../core/constants.js'
 import {
   CITY_FACADE_CONSTANTS,
   evalCrownGlassNormalTSL,
@@ -43,6 +51,13 @@ import {
   evalMasonryWeatheringTSL,
 } from './cityFacadeTSL.js'
 import { createCityFacadeAtlas } from './cityFacadeAtlas.js'
+import {
+  buildStreetlightGlowGeometry,
+  buildStreetlightPoleGeometry,
+  createStreetlightGlowMaterial,
+  createStreetlightPoleMaterial,
+  extractStreetlightSites,
+} from './streetscapeProps.js'
 import {
   SPECIES_BIRCH,
   SPECIES_BROADLEAF,
@@ -57,6 +72,18 @@ const MAX_VERTS_PER_MESH = 60_000
 const MAX_TREES_PER_TILE = 350
 const MAX_PROC_TREES_PER_TILE = 280
 const MAX_PARK_SITES_PER_TILE = 180
+const MAX_LAMPS_PER_TILE = 44
+const LAMP_POOL_CAPACITY = 360
+const LAMP_MAX_ALTITUDE_M = 1_200
+const LAMP_MAX_DIST_M = 850
+const LAMP_REBUILD_MOVE_M = 85
+const MAX_MINIMAP_ROADS = 300
+const MAX_MINIMAP_BUILDINGS = 150
+const SIDEWALK_WIDTH_M = 2.2
+const CURB_HEIGHT_M = 0.14
+const CURB_BEVEL_M = 0.08
+const BRIDGE_PARAPET_HEIGHT_M = 0.92
+const BRIDGE_PARAPET_WIDTH_M = 0.34
 const ROAD_SUBDIV_METERS = 36.0
 const DEM_PROBE_UVS = [
   [0.5, 0.5],
@@ -74,17 +101,70 @@ const ROAD_WIDTHS = {
   primary: 11,
   secondary: 8,
   tertiary: 6,
+  minor: 5.5,
+  residential: 5.5,
+  living_street: 5.0,
+  service: 2.4,
+  pedestrian: 2.4,
+  footway: 2.4,
+  path: 2.4,
 }
 
 const ROAD_TIERS = {
-  tertiary: 0.0,
+  path: 0.0,
+  footway: 0.0,
+  pedestrian: 0.0,
+  service: 0.0,
+  living_street: 0.0,
+  residential: 0.0,
+  minor: 0.0,
+  tertiary: 0.05,
   secondary: 0.35,
   primary: 0.7,
   trunk: 0.78,
   motorway: 1.0,
 }
 
-const LANDCOVER_TREE_CLASSES = new Set(['wood', 'forest', 'grass'])
+const ROAD_PRIORITIES = {
+  motorway: 0,
+  trunk: 1,
+  primary: 2,
+  secondary: 3,
+  tertiary: 4,
+  minor: 5,
+  residential: 6,
+  living_street: 7,
+  pedestrian: 8,
+  service: 9,
+  footway: 10,
+  path: 11,
+}
+
+const SIDEWALK_ROAD_CLASSES = new Set([
+  'primary',
+  'secondary',
+  'tertiary',
+  'residential',
+  'minor',
+  'living_street',
+])
+
+const PEDESTRIAN_PAVER_CLASSES = new Set([
+  'footway',
+  'path',
+  'pedestrian',
+  'service',
+])
+
+const LANDCOVER_TREE_CLASSES = new Set([
+  'wood',
+  'forest',
+  'grass',
+  'crop',
+  'farmland',
+  'wetland',
+  'scrub',
+])
 const LANDCOVER_TREE_SUBCLASSES = new Set([
   'park',
   'wood',
@@ -93,6 +173,19 @@ const LANDCOVER_TREE_SUBCLASSES = new Set([
   'recreation_ground',
   'cemetery',
   'grass',
+  'farmland',
+  'vineyard',
+  'orchard',
+  'meadow',
+  'allotments',
+  'wetland',
+  'scrub',
+  'crop',
+  'marsh',
+  'bog',
+  'reedbed',
+  'heath',
+  'grassland',
 ])
 const LANDUSE_PARK_CLASSES = new Set([
   'park',
@@ -104,6 +197,9 @@ const LANDUSE_PARK_CLASSES = new Set([
   'village_green',
   'orchard',
   'allotments',
+  'farmland',
+  'vineyard',
+  'residential',
 ])
 const NATURAL_TREE_CLASSES = new Set([
   'wood',
@@ -114,6 +210,7 @@ const NATURAL_TREE_CLASSES = new Set([
   'meadow',
   'park',
   'garden',
+  'wetland',
 ])
 const PAVED_LANDUSE_CLASSES = new Set([
   'industrial',
@@ -293,6 +390,20 @@ export class RealCitySystem extends Subsystem {
     this._waterMat = null
     this._roadMat = null
     this._treeMat = null
+    this._lampGroup = null
+    this._lampPostGeo = null
+    this._lampPostMat = null
+    this._lampPostMesh = null
+    this._lampGlowGeo = null
+    this._lampGlowMat = null
+    this._lampGlowMesh = null
+    this._lampAnchorECEF = { x: 0, y: 0, z: 0 }
+    this._lampActiveCount = 0
+    this._lastLampSyncKey = ''
+    this._tmpLampPos = new THREE.Vector3()
+    this._tmpLampEast = new THREE.Vector3()
+    this._tmpLampUp = new THREE.Vector3()
+    this._tmpLampSouth = new THREE.Vector3()
     this._tiles = new Map() // key `${z}/${tx}/${ty}` -> record
     this._endpointPromise = null
     this._inFlight = 0
@@ -301,10 +412,12 @@ export class RealCitySystem extends Subsystem {
     this._frameCounter = 0
     this._lastActiveSiteKey = ''
     this._siteRevisionCounter = 0
+    this._minimapVersion = 0
 
     this._uSunDirECEF = uniform(new THREE.Vector3(0.5, 0.4, 0.7))
     this._uSunDirScene = uniform(new THREE.Vector3(0.5, 0.6, 0.4))
     this._uTime = uniform(0)
+    this._uNightGlow = uniform(0)
     this._uBasisEast = uniform(new THREE.Vector3(1, 0, 0))
     this._uBasisUp = uniform(new THREE.Vector3(0, 1, 0))
     this._uBasisSouth = uniform(new THREE.Vector3(0, 0, 1))
@@ -315,6 +428,7 @@ export class RealCitySystem extends Subsystem {
       treesRendered: 0,
       roadSegsRendered: 0,
       waterTilesRendered: 0,
+      streetlightsRendered: 0,
       streaming: 0,
     }
   }
@@ -338,6 +452,33 @@ export class RealCitySystem extends Subsystem {
     this._roadMat = this._createSharedRoadMaterial()
     this._treeMat = this._createSharedTreeMaterial()
 
+    // Shared instanced streetlight pools (dark charcoal-steel poles + night warm glow halos)
+    this._lampGroup = new THREE.Group()
+    this._lampGroup.name = 'RealCityStreetlights'
+    this._lampGroup.visible = false
+    this._group.add(this._lampGroup)
+
+    this._lampPostGeo = buildStreetlightPoleGeometry()
+    this._lampPostMat = createStreetlightPoleMaterial()
+    this._lampPostMesh = new THREE.InstancedMesh(this._lampPostGeo, this._lampPostMat, LAMP_POOL_CAPACITY)
+    this._lampPostMesh.name = 'RealCityStreetlightPosts'
+    this._lampPostMesh.frustumCulled = false
+    this._lampPostMesh.castShadow = true
+    this._lampPostMesh.receiveShadow = false
+    this._lampPostMesh.count = 0
+    this._lampGroup.add(this._lampPostMesh)
+
+    this._lampGlowGeo = buildStreetlightGlowGeometry()
+    this._lampGlowMat = createStreetlightGlowMaterial(this._uNightGlow)
+    this._lampGlowMesh = new THREE.InstancedMesh(this._lampGlowGeo, this._lampGlowMat, LAMP_POOL_CAPACITY)
+    this._lampGlowMesh.name = 'RealCityStreetlightGlows'
+    this._lampGlowMesh.frustumCulled = false
+    this._lampGlowMesh.castShadow = false
+    this._lampGlowMesh.receiveShadow = false
+    this._lampGlowMesh.count = 0
+    this._lampGlowMesh.visible = false
+    this._lampGroup.add(this._lampGlowMesh)
+
     const ws = ctx.worldState
     if (!ws.cities) {
       ws.cities = {
@@ -348,6 +489,7 @@ export class RealCitySystem extends Subsystem {
         maskVersion: 0,
         procTreesActive: false,
         realForestActive: false,
+        minimapData: { version: 0, roads: [], buildings: [] },
       }
     } else {
       if (!Array.isArray(ws.cities.treeSites)) ws.cities.treeSites = []
@@ -357,6 +499,7 @@ export class RealCitySystem extends Subsystem {
       if (typeof ws.cities.maskVersion !== 'number') ws.cities.maskVersion = 0
       if (typeof ws.cities.procTreesActive !== 'boolean') ws.cities.procTreesActive = false
       if (typeof ws.cities.realForestActive !== 'boolean') ws.cities.realForestActive = false
+      if (!ws.cities.minimapData) ws.cities.minimapData = { version: 0, roads: [], buildings: [] }
     }
   }
 
@@ -797,10 +940,10 @@ export class RealCitySystem extends Subsystem {
       polygonOffsetUnits: -3,
     })
 
-    // aRoadUV    = (uAcross [-1..+1], distAlongMeters)
-    // aRoadClass = (classTier [0..1], isBridge [0 or 1])
+    // aRoadUV    = (uAcross [-1..+1] or [0..1] for sidewalks/curbs/parapets or metric U for plazas, distAlongMeters)
+    // aRoadClass = (classTier [0..1], isBridge [0 or 1], surfaceType [0=asphalt, 1=sidewalk, 2=curb, 3=paver/plaza, 4=parapet])
     const vRoadUV = varying(attribute('aRoadUV', 'vec2'))
-    const vRoadClass = varying(attribute('aRoadClass', 'vec2'))
+    const vRoadClass = varying(attribute('aRoadClass', 'vec3'))
     const vUnitDir = varying(attribute('aUnitDir', 'vec3'))
 
     mat.colorNode = Fn(() => {
@@ -809,52 +952,115 @@ export class RealCitySystem extends Subsystem {
       const dM = vRoadUV.y
       const tier = vRoadClass.x
       const isBridge = vRoadClass.y
+      const surf = vRoadClass.z
 
       const dist = cameraPosition.sub(positionWorld).length()
       const markFade = float(1.0).sub(smoothstep(500.0, 2200.0, dist))
       const grainFade = float(1.0).sub(smoothstep(120.0, 900.0, dist))
+      const detailFade = float(1.0).sub(smoothstep(180.0, 1100.0, dist))
 
-      // Dark micro-textured charcoal asphalt + subtle tire tracks
+      // --- 0) Charcoal Asphalt Carriageway ---
       const grain = fract(sin(floor(u.mul(18.0)).mul(12.9898).add(floor(dM.mul(2.5)).mul(78.233))).mul(43758.5453))
       const asphaltBase = mix(vec3(0.072, 0.075, 0.082), vec3(0.115, 0.118, 0.126), grain.mul(grainFade).add(0.35))
       const tireWear = float(1.0).sub(smoothstep(0.18, 0.0, abs(absU.sub(0.44))).mul(0.14))
-      let col = asphaltBase.mul(tireWear)
+      const asphaltCol = asphaltBase.mul(tireWear).toVar()
 
-      // Subtle raised concrete curb / bridge parapet edge
-      const curbMask = smoothstep(0.86, 0.94, absU)
-      const curbCol = mix(vec3(0.28, 0.28, 0.27), vec3(0.42, 0.43, 0.44), isBridge)
-      col = mix(col, curbCol, curbMask)
+      // Subtle gutter / asphalt shoulder band
+      const curbMask = smoothstep(0.86, 0.95, absU)
+      const gutterCol = mix(vec3(0.24, 0.24, 0.23), vec3(0.38, 0.39, 0.40), isBridge)
+      asphaltCol.assign(mix(asphaltCol, gutterCol, curbMask))
 
       // Crisp dashed center line (amber/gold on major roads, crisp white/amber on smaller roads)
       const isMajor = smoothstep(0.45, 0.65, tier)
+      const hasCenterLine = smoothstep(0.02, 0.08, tier)
       const dashCycle = fract(dM.div(9.0))
       const dashMask = smoothstep(0.28, 0.34, dashCycle).mul(smoothstep(0.84, 0.78, dashCycle))
 
       const centerBand = float(1.0).sub(smoothstep(0.025, 0.058, absU))
       const doubleCenter = float(1.0).sub(smoothstep(0.02, 0.045, abs(absU.sub(0.045))))
-      const centerLine = mix(centerBand.mul(dashMask), doubleCenter, isMajor)
+      const centerLine = mix(centerBand.mul(dashMask), doubleCenter, isMajor).mul(hasCenterLine)
       const centerCol = mix(vec3(0.88, 0.86, 0.78), vec3(0.92, 0.68, 0.14), isMajor)
-      col = mix(col, centerCol, centerLine.mul(markFade).mul(0.9))
+      asphaltCol.assign(mix(asphaltCol, centerCol, centerLine.mul(markFade).mul(0.9)))
 
       // Dashed white multi-lane stripes on motorways / trunks / primaries
       const laneStripe = float(1.0).sub(smoothstep(0.018, 0.042, abs(absU.sub(0.48)))).mul(dashMask).mul(isMajor)
-      col = mix(col, vec3(0.86, 0.88, 0.9), laneStripe.mul(markFade).mul(0.75))
+      asphaltCol.assign(mix(asphaltCol, vec3(0.86, 0.88, 0.9), laneStripe.mul(markFade).mul(0.75)))
 
       // Crisp white shoulder edge lines on highways
       const edgeLine = smoothstep(0.78, 0.81, absU).mul(smoothstep(0.86, 0.83, absU)).mul(isMajor)
-      col = mix(col, vec3(0.82, 0.84, 0.86), edgeLine.mul(markFade).mul(0.65))
+      asphaltCol.assign(mix(asphaltCol, vec3(0.82, 0.84, 0.86), edgeLine.mul(markFade).mul(0.65)))
 
-      return col
+      // --- 1) Raised Concrete / Stone Sidewalk Top (+0.14 m, 2.2 m wide) ---
+      const swU = clamp(u, 0.0, 1.0)
+      const slabAlong = fract(dM.div(1.8))
+      const slabAcross = fract(swU.mul(2.0))
+      const jointAlong = float(1.0).sub(smoothstep(0.0, 0.045, slabAlong)).add(smoothstep(0.955, 1.0, slabAlong))
+      const jointAcross = float(1.0).sub(smoothstep(0.0, 0.04, slabAcross)).add(smoothstep(0.96, 1.0, slabAcross))
+      const slabJoint = clamp(jointAlong.add(jointAcross), 0.0, 1.0).mul(detailFade)
+      const slabSeed = fract(sin(floor(dM.div(1.8)).mul(17.13).add(floor(swU.mul(2.0)).mul(43.71))).mul(43758.5453))
+      const swBase = mix(vec3(0.41, 0.40, 0.38), vec3(0.50, 0.48, 0.45), slabSeed.mul(0.55).add(0.25))
+      // Crisp stone curb lip highlight at street edge (swU ~ 0) and gentle shading at outer edge
+      const curbLip = float(1.0).sub(smoothstep(0.0, 0.14, swU))
+      const sidewalkCol = mix(swBase, vec3(0.54, 0.53, 0.51), curbLip.mul(0.35)).mul(float(1.0).sub(slabJoint.mul(0.24)))
+
+      // --- 2) Vertical Granite / Concrete Curb Riser (0 -> +0.14 m) ---
+      const curbBlock = fract(dM.div(1.15))
+      const curbJoint = float(1.0).sub(smoothstep(0.0, 0.05, curbBlock)).mul(detailFade)
+      const curbAO = mix(float(0.62), float(1.04), clamp(u, 0.0, 1.0))
+      const curbRiserCol = vec3(0.34, 0.34, 0.33).mul(curbAO).mul(float(1.0).sub(curbJoint.mul(0.28)))
+
+      // --- 3) Pedestrian Footways, Paths, Plazas & Service Stone Pavers ---
+      const pRow = floor(dM.div(0.62))
+      const stagger = mod(pRow, 2.0).mul(0.5)
+      const pCol = floor(u.mul(1.8).add(stagger))
+      const pU = fract(u.mul(1.8).add(stagger))
+      const pV = fract(dM.div(0.62))
+      const mortarU = float(1.0).sub(smoothstep(0.0, 0.075, pU)).add(smoothstep(0.925, 1.0, pU))
+      const mortarV = float(1.0).sub(smoothstep(0.0, 0.075, pV)).add(smoothstep(0.925, 1.0, pV))
+      const mortar = clamp(mortarU.add(mortarV), 0.0, 1.0).mul(detailFade)
+      const paverHash = fract(sin(pRow.mul(23.17).add(pCol.mul(59.41))).mul(43758.5453))
+      const paverBase = mix(vec3(0.37, 0.35, 0.32), vec3(0.49, 0.46, 0.41), paverHash)
+      const paverCol = mix(paverBase, vec3(0.21, 0.20, 0.19), mortar.mul(0.45))
+
+      // --- 4) Bridge-Deck Concrete Guardrails & Parapets ---
+      const paraPanel = fract(dM.div(4.0))
+      const paraJoint = float(1.0).sub(smoothstep(0.0, 0.035, paraPanel)).mul(detailFade)
+      const paraHeight = clamp(u, 0.0, 1.0)
+      const paraAO = mix(float(0.74), float(1.08), paraHeight)
+      const parapetCol = vec3(0.50, 0.51, 0.52).mul(paraAO).mul(float(1.0).sub(paraJoint.mul(0.25)))
+
+      // Select crisp surface channel (0=asphalt, 1=sidewalk, 2=curb, 3=paver, 4=parapet)
+      const isSidewalk = smoothstep(0.5, 0.85, surf).mul(float(1.0).sub(smoothstep(1.15, 1.5, surf)))
+      const isCurb = smoothstep(1.5, 1.85, surf).mul(float(1.0).sub(smoothstep(2.15, 2.5, surf)))
+      const isPaver = smoothstep(2.5, 2.85, surf).mul(float(1.0).sub(smoothstep(3.15, 3.5, surf)))
+      const isParapet = smoothstep(3.5, 3.85, surf)
+
+      const outCol = asphaltCol.toVar()
+      outCol.assign(mix(outCol, sidewalkCol, isSidewalk))
+      outCol.assign(mix(outCol, curbRiserCol, isCurb))
+      outCol.assign(mix(outCol, paverCol, isPaver))
+      outCol.assign(mix(outCol, parapetCol, isParapet))
+      return outCol
+    })()
+
+    mat.roughnessNode = Fn(() => {
+      const surf = vRoadClass.z
+      const isNonAsphalt = smoothstep(0.5, 0.85, surf)
+      return mix(float(0.83), float(0.91), isNonAsphalt)
     })()
 
     mat.emissiveNode = Fn(() => {
-      // Subtle streetlight sheen on major arteries at night
+      // Warm streetlight spill pools along roads, sidewalks, and pedestrian walkways at dusk & night
       const ndl = dot(normalize(vUnitDir), normalize(this._uSunDirECEF))
-      const nightMask = smoothstep(0.1, -0.08, ndl)
+      const nightMask = max(smoothstep(0.1, -0.08, ndl), this._uNightGlow.mul(0.85))
       const tier = vRoadClass.x
+      const surf = vRoadClass.z
       const dM = vRoadUV.y
-      const lampPulse = pow(sin(dM.mul(0.18)).mul(0.5).add(0.5), 3.0)
-      return vec3(0.22, 0.15, 0.06).mul(lampPulse).mul(tier.mul(0.7).add(0.2)).mul(nightMask)
+      const isParapet = smoothstep(3.5, 3.85, surf)
+      // Synchronize warm pool cadence (~42 m lamp spacing -> 2*pi/42 ≈ 0.1496 rad/m)
+      const lampPulse = pow(sin(dM.mul(0.15)).mul(0.5).add(0.5), 2.8)
+      const streetWeight = mix(tier.mul(0.65).add(0.28), float(0.12), isParapet)
+      return vec3(0.24, 0.16, 0.065).mul(lampPulse).mul(streetWeight).mul(nightMask)
     })()
 
     return mat
@@ -997,6 +1203,9 @@ export class RealCitySystem extends Subsystem {
       rebuiltWithDem: false,
       treeSites: null,
       parkSites: null,
+      lampSites: null,
+      minimapRoads: null,
+      minimapBuildings: null,
       tileMask: null,
       siteRevision: 0,
     }
@@ -1115,6 +1324,9 @@ export class RealCitySystem extends Subsystem {
     rec.hasWater = Boolean(built.waterGeo)
     rec.treeSites = built.treeSites || []
     rec.parkSites = built.parkSites || []
+    rec.lampSites = built.lampSites || []
+    rec.minimapRoads = built.minimapRoads || []
+    rec.minimapBuildings = built.minimapBuildings || []
     rec.tileMask = built.tileMask || null
   }
 
@@ -1142,6 +1354,7 @@ export class RealCitySystem extends Subsystem {
     const ctxTile = {
       tx,
       ty,
+      zoom: CITY_ZOOM,
       basis,
       south,
       sampleElev,
@@ -1157,6 +1370,7 @@ export class RealCitySystem extends Subsystem {
     const bldg = this._buildBuildingsGeo(vt.layers['building'], ctxTile)
     const water = this._buildWaterGeo(vt.layers['water'], ctxTile)
     const roads = this._buildRoadsGeo(vt.layers['transportation'], ctxTile)
+    const lampSites = extractStreetlightSites(vt.layers['transportation'], ctxTile, MAX_LAMPS_PER_TILE)
     const trees = this._buildTreesGeo(
       vt.layers['landcover'],
       vt.layers['park'],
@@ -1177,6 +1391,7 @@ export class RealCitySystem extends Subsystem {
       !trees.geo &&
       trees.treeSites.length === 0 &&
       trees.parkSites.length === 0 &&
+      lampSites.length === 0 &&
       !trees.tileMask
     ) {
       return null
@@ -1187,9 +1402,12 @@ export class RealCitySystem extends Subsystem {
       midGround,
       buildingGeo: bldg.geo,
       buildingCount: bldg.count,
+      minimapBuildings: bldg.minimapBuildings || [],
       waterGeo: water.geo,
       roadGeo: roads.geo,
       roadSegCount: roads.segCount,
+      minimapRoads: roads.minimapRoads || [],
+      lampSites,
       treeGeo: trees.geo,
       treeCount: trees.count,
       treeSites: trees.treeSites,
@@ -1200,7 +1418,7 @@ export class RealCitySystem extends Subsystem {
 
   // --- Layer 1: AAA PBR 3D Buildings (OSM hex colour + stepped penthouse crowns) ---
   _buildBuildingsGeo(layer, t) {
-    if (!layer || layer.length === 0) return { geo: null, count: 0 }
+    if (!layer || layer.length === 0) return { geo: null, count: 0, minimapBuildings: [] }
 
     const { tx, ty, basis, south, sampleElev, midGround, centerECEF, tileMeters } = t
 
@@ -1217,8 +1435,10 @@ export class RealCitySystem extends Subsystem {
       if (height <= baseH + 1) continue
       features.push({ f, props, height, baseH })
     }
-    if (features.length === 0) return { geo: null, count: 0 }
+    if (features.length === 0) return { geo: null, count: 0, minimapBuildings: [] }
     features.sort((a, b) => b.height - a.height)
+
+    const minimapBuildings = []
 
     const pos = []
     const nrm = []
@@ -1292,6 +1512,13 @@ export class RealCitySystem extends Subsystem {
       if (cu < -0.02 || cu > 1.02 || cv < -0.02 || cv > 1.02) continue
 
       const bLL = tileUVToLatLon(CITY_ZOOM, tx, ty, clampJS(cu, 0, 1), clampJS(cv, 0, 1))
+      if (minimapBuildings.length < 48) {
+        minimapBuildings.push({
+          lat: bLL.latDeg,
+          lon: bLL.lonDeg,
+          h: Math.round(height),
+        })
+      }
       const centroidElev = Math.max(0, sampleElev ? sampleElev(bLL.latDeg, bLL.lonDeg) : midGround)
       let minGroundElev = centroidElev
       let maxGroundElev = centroidElev
@@ -1586,7 +1813,7 @@ export class RealCitySystem extends Subsystem {
       buildingCount++
     }
 
-    if (indices.length === 0) return { geo: null, count: 0 }
+    if (indices.length === 0) return { geo: null, count: 0, minimapBuildings }
 
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
@@ -1601,7 +1828,7 @@ export class RealCitySystem extends Subsystem {
         ? new THREE.Uint32BufferAttribute(indices, 1)
         : new THREE.Uint16BufferAttribute(indices, 1),
     )
-    return { geo, count: buildingCount }
+    return { geo, count: buildingCount, minimapBuildings }
   }
 
   // --- Layer 2: Real 3D Reflective Animated Water (`vt.layers['water']`) ---
@@ -1721,9 +1948,9 @@ export class RealCitySystem extends Subsystem {
     return { geo }
   }
 
-  // --- Layer 3: Real 3D Crisp Asphalt Roads & Bridges (`vt.layers['transportation']`) ---
+  // --- Layer 3: Real 3D Crisp Asphalt Roads, Raised Concrete Sidewalks, Stone Plazas & Bridge Parapets ---
   _buildRoadsGeo(layer, t) {
-    if (!layer || layer.length === 0) return { geo: null, segCount: 0 }
+    if (!layer || layer.length === 0) return { geo: null, segCount: 0, minimapRoads: [] }
 
     const { tx, ty, basis, south, sampleElev, tideM, midGround, centerECEF, tileMeters } = t
 
@@ -1733,21 +1960,80 @@ export class RealCitySystem extends Subsystem {
     const roadClass = []
     const unitDirs = []
     const indices = []
+    const minimapRoads = []
 
     let vertCount = 0
     let segCount = 0
 
+    // Collect & prioritize line features (motorway -> primary -> secondary -> tertiary -> residential -> footpaths)
+    // plus pedestrian plaza polygons (f.type === 3)
+    const lineFeatures = []
+    const plazaFeatures = []
     for (let i = 0; i < layer.length; i++) {
-      if (vertCount > MAX_VERTS_PER_MESH - 16) break
       const f = layer.feature(i)
-      if (f.type !== 2) continue
-      const props = f.properties
-      const cls = props.class
-      const width = ROAD_WIDTHS[cls]
-      if (!width) continue
+      const props = f.properties || {}
       if (props.brunnel === 'tunnel') continue
+      const cls = props.class
+      if (f.type === 2) {
+        const width = ROAD_WIDTHS[cls]
+        if (!width) continue
+        lineFeatures.push({
+          f,
+          props,
+          cls,
+          width,
+          priority: ROAD_PRIORITIES[cls] ?? 20,
+          origIdx: i,
+        })
+      } else if (f.type === 3 && (cls === 'pedestrian' || cls === 'footway' || cls === 'path')) {
+        plazaFeatures.push({ f, props, cls })
+      }
+    }
+    lineFeatures.sort((a, b) => a.priority - b.priority || a.origIdx - b.origIdx)
+
+    // Helper: emit a mitered quad strip along pts[] with outward CCW winding (A0, B0, B1), (A0, B1, A1)
+    // Cross product of (B - A) x Forward determines facing normal!
+    const emitRibbonStrip = (pts, miters, tier, isBridge, surfType, getA, getB, getNormal, uA, uB) => {
+      const baseIdx = vertCount
+      for (let k = 0; k < pts.length; k++) {
+        const p = pts[k]
+        const m = miters[k]
+        const a = getA(p, m)
+        const b = getB(p, m)
+        const n = getNormal(p, m)
+
+        pos.push(a[0], a[1], a[2])
+        nrm.push(n[0], n[1], n[2])
+        roadUV.push(uA, m.distAlong)
+        roadClass.push(tier, isBridge, surfType)
+        unitDirs.push(p.ux, p.uy, p.uz)
+
+        pos.push(b[0], b[1], b[2])
+        nrm.push(n[0], n[1], n[2])
+        roadUV.push(uB, m.distAlong)
+        roadClass.push(tier, isBridge, surfType)
+        unitDirs.push(p.ux, p.uy, p.uz)
+
+        vertCount += 2
+      }
+      for (let k = 0; k < pts.length - 1; k++) {
+        const a0 = baseIdx + k * 2
+        const b0 = a0 + 1
+        const a1 = a0 + 2
+        const b1 = a0 + 3
+        indices.push(a0, b0, b1, a0, b1, a1)
+        segCount++
+      }
+    }
+
+    for (let fi = 0; fi < lineFeatures.length; fi++) {
+      if (vertCount > MAX_VERTS_PER_MESH - 16) break
+      const { f, props, cls, width } = lineFeatures[fi]
 
       const isBridge = props.brunnel === 'bridge' ? 1.0 : 0.0
+      const isPaverStrip = PEDESTRIAN_PAVER_CLASSES.has(cls)
+      const hasSidewalks = SIDEWALK_ROAD_CLASSES.has(cls)
+      const mainSurfaceType = isPaverStrip ? 3.0 : 0.0
       const tier = ROAD_TIERS[cls] ?? 0.0
       const halfW = width * 0.5
       const extent = f.extent || 4096
@@ -1757,8 +2043,26 @@ export class RealCitySystem extends Subsystem {
         const line = lines[li]
         if (!line || line.length < 2) continue
 
-        // Subdivide any segment longer than 18 m along the live DEM elevation profile
-        // so asphalt ribbons hug hills smoothly without clipping through sloped terrain tiles!
+        // Extract compact minimap polyline (motorway..residential prioritized first)
+        if (minimapRoads.length < 96 && (!isPaverStrip || minimapRoads.length < 48)) {
+          const stride = Math.max(1, Math.ceil((line.length - 1) / 8))
+          const coords = []
+          for (let k = 0; k < line.length; k += stride) {
+            const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, line[k].x / extent, line[k].y / extent)
+            coords.push([ll.latDeg, ll.lonDeg])
+          }
+          const lastIdx = line.length - 1
+          if (lastIdx > 0 && lastIdx % stride !== 0) {
+            const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, line[lastIdx].x / extent, line[lastIdx].y / extent)
+            coords.push([ll.latDeg, ll.lonDeg])
+          }
+          if (coords.length >= 2) {
+            minimapRoads.push({ coords, cls })
+          }
+        }
+
+        // Subdivide segments longer than ROAD_SUBDIV_METERS along live DEM elevation profile
+        // so asphalt & sidewalk ribbons hug hills smoothly without clipping through sloped terrain tiles!
         const subUVs = [[line[0].x / extent, line[0].y / extent]]
         for (let k = 1; k < line.length; k++) {
           const u0 = line[k - 1].x / extent
@@ -1786,9 +2090,11 @@ export class RealCitySystem extends Subsystem {
           const v = subUVs[k][1]
           const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, u, v)
           const gElev = sampleElev ? sampleElev(ll.latDeg, ll.lonDeg) : midGround
+          // Footpaths sit slightly below asphalt (0.35 vs 0.38) so crossings stay clean dark asphalt,
+          // while still riding well proud of DEM terrain!
           const alt = isBridge > 0.5
             ? Math.max(tideM, gElev) + 2.15
-            : Math.max(0, gElev) + 0.38
+            : Math.max(0, gElev) + (isPaverStrip ? 0.35 : 0.38)
 
           const pE = latLonAltToECEF(ll.latDeg, ll.lonDeg, alt)
           const px = (pE.x - centerECEF.x) * basis.east.x + (pE.y - centerECEF.y) * basis.east.y + (pE.z - centerECEF.z) * basis.east.z
@@ -1834,14 +2140,14 @@ export class RealCitySystem extends Subsystem {
           segLen.push(len)
         }
 
-        const baseIdx = vertCount
+        // Precompute per-vertex miter vectors and cumulative distance along road
+        const miters = []
         let distAlong = 0
         for (let k = 0; k < pts.length; k++) {
-          const p = pts[k]
           let rx = 0
           let ry = 0
           let rz = 0
-          let scale = halfW
+          let invCosHalf = 1.0
 
           if (k === 0) {
             rx = segRight[0][0]
@@ -1871,55 +2177,399 @@ export class RealCitySystem extends Subsystem {
               rx = mx
               ry = my
               rz = mz
-              scale = halfW / cosHalf
+              invCosHalf = 1.0 / cosHalf
             }
           }
-
           if (k > 0) distAlong += segLen[k - 1]
-
-          // Left vertex (-1)
-          pos.push(p.px - rx * scale, p.py - ry * scale, p.pz - rz * scale)
-          nrm.push(p.upX, p.upY, p.upZ)
-          roadUV.push(-1.0, distAlong)
-          roadClass.push(tier, isBridge)
-          unitDirs.push(p.ux, p.uy, p.uz)
-
-          // Right vertex (+1)
-          pos.push(p.px + rx * scale, p.py + ry * scale, p.pz + rz * scale)
-          nrm.push(p.upX, p.upY, p.upZ)
-          roadUV.push(1.0, distAlong)
-          roadClass.push(tier, isBridge)
-          unitDirs.push(p.ux, p.uy, p.uz)
-
-          vertCount += 2
+          miters.push({ rx, ry, rz, invCosHalf, distAlong })
         }
 
-        // Connect mitered quad strip facing +Up: (L0, R0, R1), (L0, R1, L1)
-        for (let k = 0; k < pts.length - 1; k++) {
-          const l0 = baseIdx + k * 2
-          const r0 = l0 + 1
-          const l1 = l0 + 2
-          const r1 = l0 + 3
-          indices.push(l0, r0, r1, l0, r1, l1)
+        const upNormal = (p) => [p.upX, p.upY, p.upZ]
+        const plusRightNormal = (_p, m) => [m.rx, m.ry, m.rz]
+        const minusRightNormal = (_p, m) => [-m.rx, -m.ry, -m.rz]
+
+        // 1) Main road carriageway (asphalt surfaceType=0) or pedestrian stone/paver strip (surfaceType=3)
+        emitRibbonStrip(
+          pts,
+          miters,
+          tier,
+          isBridge,
+          mainSurfaceType,
+          (p, m) => {
+            const s = halfW * m.invCosHalf
+            return [p.px - m.rx * s, p.py - m.ry * s, p.pz - m.rz * s]
+          },
+          (p, m) => {
+            const s = halfW * m.invCosHalf
+            return [p.px + m.rx * s, p.py + m.ry * s, p.pz + m.rz * s]
+          },
+          upNormal,
+          isPaverStrip ? 0.0 : -1.0,
+          isPaverStrip ? width : 1.0,
+        )
+
+        // 2) Raised concrete/stone sidewalks (+0.14 m curb step, 2.2 m wide each side) on urban streets
+        let outerSpanM = halfW
+        let edgeBaseH = 0.0
+        if (hasSidewalks && vertCount + pts.length * 8 <= MAX_VERTS_PER_MESH - 1500) {
+          const curbInnerM = halfW
+          const curbTopM = halfW + CURB_BEVEL_M
+          const swOuterM = curbTopM + SIDEWALK_WIDTH_M
+          outerSpanM = swOuterM
+          edgeBaseH = CURB_HEIGHT_M
+
+          // Left vertical curb riser (facing +Right toward street: A=Top, B=Bottom)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            2.0,
+            (p, m) => {
+              const s = curbTopM * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py - m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz - m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            (p, m) => {
+              const s = curbInnerM * m.invCosHalf
+              return [p.px - m.rx * s, p.py - m.ry * s, p.pz - m.rz * s]
+            },
+            plusRightNormal,
+            1.0,
+            0.0,
+          )
+
+          // Left raised concrete sidewalk top (A=Outer Left, B=Inner Curb Top, facing +Up)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            1.0,
+            (p, m) => {
+              const s = swOuterM * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py - m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz - m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            (p, m) => {
+              const s = curbTopM * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py - m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz - m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            upNormal,
+            1.0,
+            0.0,
+          )
+
+          // Right vertical curb riser (facing -Right toward street: A=Bottom, B=Top)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            2.0,
+            (p, m) => {
+              const s = curbInnerM * m.invCosHalf
+              return [p.px + m.rx * s, p.py + m.ry * s, p.pz + m.rz * s]
+            },
+            (p, m) => {
+              const s = curbTopM * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py + m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz + m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            minusRightNormal,
+            0.0,
+            1.0,
+          )
+
+          // Right raised concrete sidewalk top (A=Inner Curb Top, B=Outer Right, facing +Up)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            1.0,
+            (p, m) => {
+              const s = curbTopM * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py + m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz + m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            (p, m) => {
+              const s = swOuterM * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py + m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz + m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            upNormal,
+            0.0,
+            1.0,
+          )
+        }
+
+        // 3) Bridge-deck concrete guardrails & parapets (+0.92 m tall barriers along both bridge edges!)
+        if (isBridge > 0.5 && vertCount + pts.length * 12 <= MAX_VERTS_PER_MESH - 256) {
+          const paraIn = outerSpanM
+          const paraOut = outerSpanM + BRIDGE_PARAPET_WIDTH_M
+          const paraBotH = edgeBaseH
+          const paraTopH = edgeBaseH + BRIDGE_PARAPET_HEIGHT_M
+
+          // Left parapet: inner face (+Right), top cap (+Up), outer face (-Right)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            4.0,
+            (p, m) => {
+              const s = paraIn * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * paraTopH,
+                p.py - m.ry * s + p.upY * paraTopH,
+                p.pz - m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            (p, m) => {
+              const s = paraIn * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * paraBotH,
+                p.py - m.ry * s + p.upY * paraBotH,
+                p.pz - m.rz * s + p.upZ * paraBotH,
+              ]
+            },
+            plusRightNormal,
+            1.0,
+            0.0,
+          )
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            4.0,
+            (p, m) => {
+              const s = paraOut * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * paraTopH,
+                p.py - m.ry * s + p.upY * paraTopH,
+                p.pz - m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            (p, m) => {
+              const s = paraIn * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * paraTopH,
+                p.py - m.ry * s + p.upY * paraTopH,
+                p.pz - m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            upNormal,
+            1.0,
+            1.0,
+          )
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            4.0,
+            (p, m) => {
+              const s = paraOut * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * paraBotH,
+                p.py - m.ry * s + p.upY * paraBotH,
+                p.pz - m.rz * s + p.upZ * paraBotH,
+              ]
+            },
+            (p, m) => {
+              const s = paraOut * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * paraTopH,
+                p.py - m.ry * s + p.upY * paraTopH,
+                p.pz - m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            minusRightNormal,
+            0.0,
+            1.0,
+          )
+
+          // Right parapet: inner face (-Right), top cap (+Up), outer face (+Right)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            4.0,
+            (p, m) => {
+              const s = paraIn * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * paraBotH,
+                p.py + m.ry * s + p.upY * paraBotH,
+                p.pz + m.rz * s + p.upZ * paraBotH,
+              ]
+            },
+            (p, m) => {
+              const s = paraIn * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * paraTopH,
+                p.py + m.ry * s + p.upY * paraTopH,
+                p.pz + m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            minusRightNormal,
+            0.0,
+            1.0,
+          )
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            4.0,
+            (p, m) => {
+              const s = paraIn * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * paraTopH,
+                p.py + m.ry * s + p.upY * paraTopH,
+                p.pz + m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            (p, m) => {
+              const s = paraOut * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * paraTopH,
+                p.py + m.ry * s + p.upY * paraTopH,
+                p.pz + m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            upNormal,
+            1.0,
+            1.0,
+          )
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            4.0,
+            (p, m) => {
+              const s = paraOut * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * paraTopH,
+                p.py + m.ry * s + p.upY * paraTopH,
+                p.pz + m.rz * s + p.upZ * paraTopH,
+              ]
+            },
+            (p, m) => {
+              const s = paraOut * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * paraBotH,
+                p.py + m.ry * s + p.upY * paraBotH,
+                p.pz + m.rz * s + p.upZ * paraBotH,
+              ]
+            },
+            plusRightNormal,
+            1.0,
+            0.0,
+          )
+        }
+      }
+    }
+
+    // 4) Pedestrian stone plazas (f.type === 3 polygon areas in OpenFreeMap transportation layer!)
+    for (let pi = 0; pi < plazaFeatures.length; pi++) {
+      if (vertCount > MAX_VERTS_PER_MESH - 16) break
+      const { f } = plazaFeatures[pi]
+      const extent = f.extent || 4096
+      const polygons = classifyRings(f.loadGeometry())
+      for (let g = 0; g < polygons.length; g++) {
+        const rings = polygons[g]
+        const outer = rings[0]
+        if (!outer || outer.length < 3) continue
+        const flat2D = []
+        const holeIndices = []
+        const ringUVs = []
+        for (let ri = 0; ri < rings.length; ri++) {
+          const ring = rings[ri]
+          if (ring.length < 3) continue
+          if (ri > 0) holeIndices.push(flat2D.length / 2)
+          let len = ring.length
+          if (len > 3 && ring[0].x === ring[len - 1].x && ring[0].y === ring[len - 1].y) len--
+          if (len < 3) continue
+          for (let k = 0; k < len; k++) {
+            const u = ring[k].x / extent
+            const v = ring[k].y / extent
+            flat2D.push(u, v)
+            ringUVs.push([u, v])
+          }
+        }
+        if (ringUVs.length < 3 || vertCount + ringUVs.length > MAX_VERTS_PER_MESH) continue
+        const tris = Earcut.triangulate(flat2D, holeIndices, 2)
+        if (tris.length < 3) continue
+
+        const baseIdx = vertCount
+        for (let k = 0; k < ringUVs.length; k++) {
+          const u = ringUVs[k][0]
+          const v = ringUVs[k][1]
+          const ll = tileUVToLatLon(CITY_ZOOM, tx, ty, u, v)
+          const gElev = sampleElev ? sampleElev(ll.latDeg, ll.lonDeg) : midGround
+          const pE = latLonAltToECEF(ll.latDeg, ll.lonDeg, Math.max(0, gElev) + 0.36)
+          const px = (pE.x - centerECEF.x) * basis.east.x + (pE.y - centerECEF.y) * basis.east.y + (pE.z - centerECEF.z) * basis.east.z
+          const py = (pE.x - centerECEF.x) * basis.up.x + (pE.y - centerECEF.y) * basis.up.y + (pE.z - centerECEF.z) * basis.up.z
+          const pz = (pE.x - centerECEF.x) * south.x + (pE.y - centerECEF.y) * south.y + (pE.z - centerECEF.z) * south.z
+          const rLen = Math.hypot(pE.x, pE.y, pE.z) || R_EARTH
+          const ux = pE.x / rLen
+          const uy = pE.y / rLen
+          const uz = pE.z / rLen
+          const nx = ux * basis.east.x + uy * basis.east.y + uz * basis.east.z
+          const ny = ux * basis.up.x + uy * basis.up.y + uz * basis.up.z
+          const nz = ux * south.x + uy * south.y + uz * south.z
+
+          pos.push(px, py, pz)
+          nrm.push(nx, ny, nz)
+          roadUV.push(u * tileMeters, v * tileMeters)
+          roadClass.push(0.0, 0.0, 3.0)
+          unitDirs.push(ux, uy, uz)
+          vertCount++
+        }
+        for (let ti = 0; ti < tris.length; ti += 3) {
+          indices.push(baseIdx + tris[ti], baseIdx + tris[ti + 2], baseIdx + tris[ti + 1])
           segCount++
         }
       }
     }
 
-    if (indices.length === 0) return { geo: null, segCount: 0 }
+    if (indices.length === 0) return { geo: null, segCount: 0, minimapRoads }
 
     const geo = new THREE.BufferGeometry()
     geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
     geo.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3))
     geo.setAttribute('aRoadUV', new THREE.Float32BufferAttribute(roadUV, 2))
-    geo.setAttribute('aRoadClass', new THREE.Float32BufferAttribute(roadClass, 2))
+    geo.setAttribute('aRoadClass', new THREE.Float32BufferAttribute(roadClass, 3))
     geo.setAttribute('aUnitDir', new THREE.Float32BufferAttribute(unitDirs, 3))
     geo.setIndex(
       vertCount > 65535
         ? new THREE.Uint32BufferAttribute(indices, 1)
         : new THREE.Uint16BufferAttribute(indices, 1),
     )
-    return { geo, segCount }
+    return { geo, segCount, minimapRoads }
   }
 
   // --- Layer 4: Real 3D Parks, Woodlands & Tile Exclusion Masks (`landcover` + `park` + `landuse` + `natural`, strictly clipped out of water, buildings & roads!) ---
@@ -1972,7 +2622,8 @@ export class RealCitySystem extends Subsystem {
       }
     }
 
-    // 1) Qualifying Urban Park, Woodland, Forest, Grass, Cemetery & Recreation Ground polygons
+    // 1) Qualifying Urban Park, Suburban Residential, Woodland, Forest, Farmland, Vineyard,
+    //    Wetland, Meadow, Scrub, Grass, Cemetery & Recreation Ground polygons
     const polys = []
     collectPolyLayer(landcoverLayer, polys, (props) => {
       const cls = props.class ?? ''
@@ -1980,14 +2631,29 @@ export class RealCitySystem extends Subsystem {
       if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
         return { density: 1.0, kind: 'forest' }
       }
+      if (cls === 'wetland' || sub === 'wetland' || sub === 'marsh' || sub === 'bog' || sub === 'reedbed') {
+        return { density: 0.34, kind: 'wetland' }
+      }
+      if (sub === 'vineyard') {
+        return { density: 0.28, kind: 'vineyard' }
+      }
+      if (sub === 'orchard') {
+        return { density: 0.68, kind: 'farmland' }
+      }
+      if (cls === 'crop' || cls === 'farmland' || sub === 'farmland' || sub === 'crop' || sub === 'allotments') {
+        return { density: sub === 'allotments' ? 0.36 : 0.24, kind: 'farmland' }
+      }
       if (sub === 'park' || sub === 'garden' || sub === 'cemetery' || sub === 'recreation_ground') {
         return { density: sub === 'cemetery' ? 0.72 : 0.86, kind: 'park' }
       }
-      if (cls === 'grass') {
-        return { density: 0.54, kind: 'park' }
+      if (cls === 'scrub' || sub === 'scrub' || sub === 'meadow' || sub === 'grassland' || sub === 'heath') {
+        return { density: 0.44, kind: 'meadow' }
+      }
+      if (cls === 'grass' || sub === 'grass') {
+        return { density: 0.52, kind: 'meadow' }
       }
       if (LANDCOVER_TREE_CLASSES.has(cls) || LANDCOVER_TREE_SUBCLASSES.has(sub)) {
-        return { density: 0.65, kind: 'park' }
+        return { density: 0.56, kind: 'meadow' }
       }
       return null
     })
@@ -1997,6 +2663,22 @@ export class RealCitySystem extends Subsystem {
       const sub = props.subclass ?? ''
       if (cls === 'forest' || cls === 'wood' || sub === 'forest' || sub === 'wood') {
         return { density: 0.96, kind: 'forest' }
+      }
+      if (cls === 'vineyard' || sub === 'vineyard') {
+        return { density: 0.28, kind: 'vineyard' }
+      }
+      if (cls === 'orchard' || sub === 'orchard') {
+        return { density: 0.68, kind: 'farmland' }
+      }
+      if (cls === 'farmland' || sub === 'farmland' || cls === 'allotments' || sub === 'allotments') {
+        return { density: cls === 'allotments' || sub === 'allotments' ? 0.38 : 0.24, kind: 'farmland' }
+      }
+      if (cls === 'meadow' || sub === 'meadow' || cls === 'grass' || sub === 'grass' || cls === 'village_green' || sub === 'village_green') {
+        return { density: 0.44, kind: 'meadow' }
+      }
+      if (cls === 'residential' || sub === 'residential') {
+        // Suburban yards & tree-lined neighborhoods (strictly clipped out of buildings & roads!)
+        return { density: 0.34, kind: 'park' }
       }
       if (LANDUSE_PARK_CLASSES.has(cls) || LANDUSE_PARK_CLASSES.has(sub)) {
         const dens =
@@ -2015,8 +2697,14 @@ export class RealCitySystem extends Subsystem {
       if (cls === 'wood' || cls === 'forest' || sub === 'wood' || sub === 'forest') {
         return { density: 0.98, kind: 'forest' }
       }
+      if (cls === 'wetland' || sub === 'wetland') {
+        return { density: 0.34, kind: 'wetland' }
+      }
+      if (cls === 'meadow' || cls === 'grassland' || cls === 'scrub' || cls === 'heath') {
+        return { density: 0.44, kind: 'meadow' }
+      }
       if (NATURAL_TREE_CLASSES.has(cls) || NATURAL_TREE_CLASSES.has(sub)) {
-        return { density: 0.55, kind: 'park' }
+        return { density: 0.58, kind: 'park' }
       }
       return null
     })
@@ -2215,10 +2903,14 @@ export class RealCitySystem extends Subsystem {
 
       // Coherent organic grove clumping so parks have lush wooded groves + open sunlit lawns!
       const groveNoise = fbm2D((tx + u) * 5.5, (ty + v) * 5.5, 3, 2713)
+      const isWetland = bestKind === 'wetland'
+      const effectiveNearWater = nearWater || isWetland
       const clumpedDensity =
         bestKind === 'forest'
           ? clampJS(bestDensity * (0.65 + groveNoise * 0.55), 0, 1)
-          : clampJS(bestDensity * (0.28 + groveNoise * 0.95), 0, 1)
+          : bestKind === 'farmland' || bestKind === 'vineyard'
+            ? clampJS(bestDensity * (0.22 + groveNoise * 1.1), 0, 1)
+            : clampJS(bestDensity * (0.28 + groveNoise * 0.95), 0, 1)
 
       let spawnedTree = false
       if (treeSites.length < maxTrees && densRoll <= clumpedDensity) {
@@ -2234,14 +2926,14 @@ export class RealCitySystem extends Subsystem {
         if (groundElev > 520 || absLat > 55) {
           speciesIdx =
             groveRoll < 0.58 ? SPECIES_CONIFER : groveRoll < 0.86 ? SPECIES_BIRCH : SPECIES_BROADLEAF
-        } else if (nearWater) {
+        } else if (effectiveNearWater) {
           speciesIdx =
             groveRoll < 0.48 ? SPECIES_BIRCH : groveRoll < 0.86 ? SPECIES_BROADLEAF : SPECIES_CONIFER
         } else if (bestKind === 'forest') {
           speciesIdx =
             groveRoll < 0.38 ? SPECIES_CONIFER : groveRoll < 0.78 ? SPECIES_BROADLEAF : SPECIES_BIRCH
         } else {
-          // Landmark urban parks (Central Park, Hyde Park, Bois de Boulogne, Golden Gate Park)
+          // Landmark urban parks, rural hedgerows, orchards & suburban streets
           speciesIdx =
             groveRoll < 0.52 ? SPECIES_BROADLEAF : groveRoll < 0.82 ? SPECIES_BIRCH : SPECIES_CONIFER
         }
@@ -2259,16 +2951,22 @@ export class RealCitySystem extends Subsystem {
           rotY,
           speciesIdx,
           tint: seed3,
-          nearWater,
-          layer: 'park',
+          nearWater: effectiveNearWater,
+          layer: bestKind,
         })
         rawTreeSites.push({ u, v, seed, ll, groundElev })
         spawnedTree = true
       }
 
-      // Collect park/meadow/shoreline flora sites for WeedsJS wildflowers, brambles & coastal reeds
+      // Collect park/meadow/farmland/vineyard/wetland flora sites for WeedsJS wildflowers, brambles & reeds
       if (parkSites.length < MAX_PARK_SITES_PER_TILE) {
-        const wantsParkFlora = !spawnedTree || nearWater || seed3 < 0.38
+        const wantsParkFlora =
+          !spawnedTree ||
+          effectiveNearWater ||
+          bestKind === 'farmland' ||
+          bestKind === 'vineyard' ||
+          bestKind === 'meadow' ||
+          seed3 < 0.38
         if (wantsParkFlora) {
           parkSites.push({
             latDeg: ll.latDeg,
@@ -2276,7 +2974,7 @@ export class RealCitySystem extends Subsystem {
             groundElev,
             ecef: latLonAltToECEF(ll.latDeg, ll.lonDeg, groundElev - 0.04),
             kind: bestKind,
-            nearWater: nearWater || (groundElev >= 0.05 && groundElev <= 4.5),
+            nearWater: effectiveNearWater || (groundElev >= 0.05 && groundElev <= 4.5),
             scale: 0.95 + seed * 0.65,
             rotY: seed2 * TAU,
             tint: seed3,
@@ -2488,6 +3186,9 @@ export class RealCitySystem extends Subsystem {
     rec.probeElevs = null
     rec.treeSites = null
     rec.parkSites = null
+    rec.lampSites = null
+    rec.minimapRoads = null
+    rec.minimapBuildings = null
     rec.tileMask = null
   }
 
@@ -2501,6 +3202,7 @@ export class RealCitySystem extends Subsystem {
         maskVersion: 0,
         procTreesActive: false,
         realForestActive: false,
+        minimapData: { version: 0, roads: [], buildings: [] },
       }
     }
     readyTiles.sort((a, b) => a.priority - b.priority)
@@ -2509,11 +3211,13 @@ export class RealCitySystem extends Subsystem {
       const r = readyTiles[i]
       sig += `${r.key}#${r.siteRevision};`
     }
-    if (sig === this._lastActiveSiteKey) return
+    if (sig === this._lastActiveSiteKey) return sig
     this._lastActiveSiteKey = sig
 
     const treeSites = []
     const parkSites = []
+    const minimapRoads = []
+    const minimapBuildings = []
     const tileMasks = ws.cities.tileMasks instanceof Map ? ws.cities.tileMasks : new Map()
     tileMasks.clear()
 
@@ -2525,16 +3229,139 @@ export class RealCitySystem extends Subsystem {
       if (r.parkSites && r.parkSites.length > 0) {
         for (let j = 0; j < r.parkSites.length; j++) parkSites.push(r.parkSites[j])
       }
+      if (r.minimapRoads && r.minimapRoads.length > 0 && minimapRoads.length < MAX_MINIMAP_ROADS) {
+        for (let j = 0; j < r.minimapRoads.length && minimapRoads.length < MAX_MINIMAP_ROADS; j++) {
+          minimapRoads.push(r.minimapRoads[j])
+        }
+      }
+      if (r.minimapBuildings && r.minimapBuildings.length > 0) {
+        for (let j = 0; j < r.minimapBuildings.length; j++) {
+          minimapBuildings.push(r.minimapBuildings[j])
+        }
+      }
       if (r.tileMask) {
         r.tileMask.revision = r.siteRevision
         tileMasks.set(r.key, r.tileMask)
       }
     }
+
+    if (minimapBuildings.length > MAX_MINIMAP_BUILDINGS) {
+      minimapBuildings.sort((a, b) => b.h - a.h)
+      minimapBuildings.length = MAX_MINIMAP_BUILDINGS
+    }
+
     ws.cities.treeSites = treeSites
     ws.cities.parkSites = parkSites
     ws.cities.tileMasks = tileMasks
     ws.cities.siteVersion = (ws.cities.siteVersion ?? 0) + 1
     ws.cities.maskVersion = (ws.cities.maskVersion ?? 0) + 1
+    ws.cities.minimapData = {
+      version: ++this._minimapVersion,
+      roads: minimapRoads,
+      buildings: minimapBuildings,
+    }
+    return sig
+  }
+
+  _syncStreetlights(ws, activeReadyTiles, siteSig) {
+    if (!this._lampPostMesh || !this._lampGlowMesh || !this._lampGroup) return
+
+    const camECEF = ws.camera.ecef
+    const dxA = camECEF.x - this._lampAnchorECEF.x
+    const dyA = camECEF.y - this._lampAnchorECEF.y
+    const dzA = camECEF.z - this._lampAnchorECEF.z
+    const movedFar = dxA * dxA + dyA * dyA + dzA * dzA > LAMP_REBUILD_MOVE_M * LAMP_REBUILD_MOVE_M
+
+    if (siteSig === this._lastLampSyncKey && !movedFar) return
+    this._lastLampSyncKey = siteSig
+
+    const maxDist2 = LAMP_MAX_DIST_M * LAMP_MAX_DIST_M
+    const candidates = []
+
+    for (let i = 0; i < activeReadyTiles.length; i++) {
+      const list = activeReadyTiles[i].lampSites
+      if (!list || list.length === 0) continue
+      for (let j = 0; j < list.length; j++) {
+        const st = list[j]
+        const e = st.ecef
+        const dx = e.x - camECEF.x
+        const dy = e.y - camECEF.y
+        const dz = e.z - camECEF.z
+        const d2 = dx * dx + dy * dy + dz * dz
+        if (d2 > maxDist2) continue
+        candidates.push({ st, d2 })
+      }
+    }
+
+    if (candidates.length === 0) {
+      this._lampActiveCount = 0
+      this._lampPostMesh.count = 0
+      this._lampGlowMesh.count = 0
+      this._lampGroup.visible = false
+      return
+    }
+
+    if (candidates.length > LAMP_POOL_CAPACITY) {
+      candidates.sort((a, b) => a.d2 - b.d2)
+      candidates.length = LAMP_POOL_CAPACITY
+    }
+
+    this._lampAnchorECEF.x = camECEF.x
+    this._lampAnchorECEF.y = camECEF.y
+    this._lampAnchorECEF.z = camECEF.z
+
+    const af = this.ctx.anchorFrame
+    const tmpPos = this._tmpLampPos
+    const tmpEast = this._tmpLampEast
+    const tmpUp = this._tmpLampUp
+    const tmpSouth = this._tmpLampSouth
+    const postArr = this._lampPostMesh.instanceMatrix.array
+    const glowArr = this._lampGlowMesh.instanceMatrix.array
+
+    const count = candidates.length
+    for (let i = 0; i < count; i++) {
+      const st = candidates[i].st
+      af.ecefToCameraRel(st.ecef, this._lampAnchorECEF, tmpPos)
+
+      const enu = computeENUBasis(st.latDeg, st.lonDeg)
+      af.ecefDirToScene(enu.east, tmpEast).normalize()
+      af.ecefDirToScene(enu.up, tmpUp).normalize()
+      af.ecefDirToScene({ x: -enu.north.x, y: -enu.north.y, z: -enu.north.z }, tmpSouth).normalize()
+
+      const rotY = Number.isFinite(st.rotY) ? st.rotY : 0
+      const c = Math.cos(rotY)
+      const s = Math.sin(rotY)
+      const o = i * 16
+
+      // Column 0: rotated local East (+X = cantilever arm pointing over carriageway)
+      const m0 = tmpEast.x * c - tmpSouth.x * s
+      const m1 = tmpEast.y * c - tmpSouth.y * s
+      const m2 = tmpEast.z * c - tmpSouth.z * s
+      // Column 1: local curved-Earth Up (+Y = vertical pole shaft)
+      const m4 = tmpUp.x
+      const m5 = tmpUp.y
+      const m6 = tmpUp.z
+      // Column 2: rotated local South (+Z)
+      const m8 = tmpEast.x * s + tmpSouth.x * c
+      const m9 = tmpEast.y * s + tmpSouth.y * c
+      const m10 = tmpEast.z * s + tmpSouth.z * c
+
+      postArr[o + 0] = m0; postArr[o + 1] = m1; postArr[o + 2] = m2; postArr[o + 3] = 0
+      postArr[o + 4] = m4; postArr[o + 5] = m5; postArr[o + 6] = m6; postArr[o + 7] = 0
+      postArr[o + 8] = m8; postArr[o + 9] = m9; postArr[o + 10] = m10; postArr[o + 11] = 0
+      postArr[o + 12] = tmpPos.x; postArr[o + 13] = tmpPos.y; postArr[o + 14] = tmpPos.z; postArr[o + 15] = 1
+
+      glowArr[o + 0] = m0; glowArr[o + 1] = m1; glowArr[o + 2] = m2; glowArr[o + 3] = 0
+      glowArr[o + 4] = m4; glowArr[o + 5] = m5; glowArr[o + 6] = m6; glowArr[o + 7] = 0
+      glowArr[o + 8] = m8; glowArr[o + 9] = m9; glowArr[o + 10] = m10; glowArr[o + 11] = 0
+      glowArr[o + 12] = tmpPos.x; glowArr[o + 13] = tmpPos.y; glowArr[o + 14] = tmpPos.z; glowArr[o + 15] = 1
+    }
+
+    this._lampActiveCount = count
+    this._lampPostMesh.count = count
+    this._lampGlowMesh.count = count
+    this._lampPostMesh.instanceMatrix.needsUpdate = true
+    this._lampGlowMesh.instanceMatrix.needsUpdate = true
   }
 
   render(renderer, scene, camera, worldState) {
@@ -2549,12 +3376,20 @@ export class RealCitySystem extends Subsystem {
     if (!showCities) {
       if (this._lastActiveSiteKey !== '') {
         this._lastActiveSiteKey = ''
+        this._lastLampSyncKey = ''
+        this._lampActiveCount = 0
+        if (this._lampGroup) this._lampGroup.visible = false
         if (ws.cities) {
           ws.cities.treeSites = []
           ws.cities.parkSites = []
           ws.cities.tileMasks?.clear?.()
           ws.cities.siteVersion = (ws.cities.siteVersion ?? 0) + 1
           ws.cities.maskVersion = (ws.cities.maskVersion ?? 0) + 1
+          ws.cities.minimapData = {
+            version: ++this._minimapVersion,
+            roads: [],
+            buildings: [],
+          }
         }
       }
       this.stats.activeTiles = 0
@@ -2562,6 +3397,7 @@ export class RealCitySystem extends Subsystem {
       this.stats.treesRendered = 0
       this.stats.roadSegsRendered = 0
       this.stats.waterTilesRendered = 0
+      this.stats.streetlightsRendered = 0
       this.stats.streaming = this._inFlight
       return
     }
@@ -2574,6 +3410,11 @@ export class RealCitySystem extends Subsystem {
     this._uBasisUp.value.set(af.basis.up.x, af.basis.up.y, af.basis.up.z)
     this._uBasisSouth.value.set(af.south.x, af.south.y, af.south.z)
     this._uTime.value = ws.realElapsedSec ?? 0
+    const sunElevationDeg = Number.isFinite(ws.astronomy?.sunElevationDeg)
+      ? ws.astronomy.sunElevationDeg
+      : 35
+    const nightGlow = clampJS((5 - sunElevationDeg) / 10, 0, 1)
+    this._uNightGlow.value = nightGlow
 
     if (this._forestSystem) {
       this._forestSystem.updateFrameParams({
@@ -2706,7 +3547,27 @@ export class RealCitySystem extends Subsystem {
       }
     }
 
-    this._publishCityFloraSites(ws, activeReadyTiles)
+    const siteSig = this._publishCityFloraSites(ws, activeReadyTiles)
+
+    // Instanced streetlights: visible only below 1,200 m altitude, Float64 RTE anchored!
+    const showLamps = ws.camera.altitude < LAMP_MAX_ALTITUDE_M
+    if (this._lampGroup) {
+      if (showLamps) {
+        this._syncStreetlights(ws, activeReadyTiles, siteSig)
+        if (this._lampActiveCount > 0) {
+          af.ecefToCameraRel(this._lampAnchorECEF, camECEF, this._lampGroup.position)
+          this._lampGroup.visible = true
+          if (this._lampGlowMesh) {
+            this._lampGlowMesh.visible = nightGlow > 0.005
+          }
+        } else {
+          this._lampGroup.visible = false
+        }
+      } else {
+        this._lampGroup.visible = false
+      }
+    }
+
     this._pumpQueue()
 
     this.stats.activeTiles = activeTiles
@@ -2714,6 +3575,7 @@ export class RealCitySystem extends Subsystem {
     this.stats.treesRendered = procTreesActive ? (ws.flora?.culling?.trees?.visible ?? trees) : trees
     this.stats.roadSegsRendered = roadSegs
     this.stats.waterTilesRendered = waterTiles
+    this.stats.streetlightsRendered = showLamps ? this._lampActiveCount : 0
     this.stats.streaming = this._inFlight
   }
 
@@ -2749,6 +3611,12 @@ export class RealCitySystem extends Subsystem {
     this._waterMat?.dispose()
     this._roadMat?.dispose()
     this._treeMat?.dispose()
+    this._lampPostGeo?.dispose()
+    this._lampPostMat?.dispose()
+    this._lampPostMesh?.dispose?.()
+    this._lampGlowGeo?.dispose()
+    this._lampGlowMat?.dispose()
+    this._lampGlowMesh?.dispose?.()
     if (this._group) this.ctx?.scene.remove(this._group)
   }
 }

@@ -1,5 +1,13 @@
 import { CAMERA_PRESETS, REAL_EARTH_DESTINATIONS } from '../core/CameraRig.js'
 import { formatAltitude, formatLatLon } from '../core/constants.js'
+import { MINIMAP_SIZE_PX, Minimap, formatTraversalSpeedBadge } from './Minimap.js'
+
+const TRAVERSAL_PILLS = [
+  { id: 'free', label: 'Free', title: 'Free Earth-to-Street Camera (G to cycle)' },
+  { id: 'walk', label: 'Walk', title: 'Street Explorer — WASD + Shift Sprint + Space Jump (G)' },
+  { id: 'drive', label: 'Drive', title: 'Street Car — W/S Throttle + A/D Steer + Shift Boost (G)' },
+  { id: 'flight', label: 'Fly', title: 'Banking Aircraft — W/S Throttle + A/D Bank + Q/E Pitch (G)' },
+]
 
 const LAYER_TOGGLES = [
   { key: 'water', label: 'Water' },
@@ -84,9 +92,14 @@ export class Hud {
 
     this._renderShell()
     this._renderLensOverlay()
+    this.minimap = new Minimap(this._els.minimapCanvas, {
+      sizePx: MINIMAP_SIZE_PX,
+      visible: true,
+    })
     this._bindInteractions()
     this.setLens(this.kernel.worldState.visionLens || 'daylight', false)
     this.refresh(true)
+    this.updateMinimap(true)
   }
 
   _syncToLiveNow() {
@@ -174,12 +187,39 @@ export class Hud {
       toggleBtn.classList.toggle('active', next)
       toggleBtn.setAttribute('aria-expanded', String(next))
     }
+    if (side === 'left') {
+      this.rootEl.classList.toggle('hud-left-open', next)
+    }
     if (next) this.refresh(true)
     return next
   }
 
   toggleDrawer(side) {
     return this.setDrawer(side, !this._drawers[side])
+  }
+
+  setMinimapVisible(visible) {
+    const next = this.minimap ? this.minimap.setVisible(visible) : Boolean(visible)
+    if (this._els.minimapCard) {
+      this._els.minimapCard.classList.toggle('minimap-hidden', !next)
+      this._els.minimapCard.setAttribute('aria-hidden', String(!next))
+    }
+    if (this._els.minimapToggleBtn) {
+      this._els.minimapToggleBtn.classList.toggle('active', next)
+      this._els.minimapToggleBtn.setAttribute('aria-pressed', String(next))
+    }
+    if (next) this.updateMinimap(true)
+    return next
+  }
+
+  toggleMinimap() {
+    const cur = this.minimap ? this.minimap.isVisible() : true
+    return this.setMinimapVisible(!cur)
+  }
+
+  updateMinimap(force = false) {
+    if (!this.minimap || this._photoMode) return false
+    return this.minimap.render(this.kernel.worldState, performance.now(), force)
   }
 
   setPhotoMode(enabled) {
@@ -278,6 +318,33 @@ export class Hud {
       </header>
 
       <div class="hud-middle">
+        <div class="hud-panel dock-group traversal-dock" data-el="traversalDock">
+          <div class="traversal-pills" data-el="traversalPills">
+            ${TRAVERSAL_PILLS.map(
+              (m) =>
+                `<button class="dock-pill traversal-pill ${m.id === 'free' ? 'active' : ''}" data-traversal-mode="${m.id}" title="${m.title}">${m.label}</button>`,
+            ).join('')}
+          </div>
+          <span class="traversal-speed-badge" data-el="traversalSpeed"></span>
+          <button
+            class="dock-pill minimap-toggle-btn active"
+            data-el="minimapToggleBtn"
+            data-minimap-toggle
+            aria-pressed="true"
+            title="Toggle Tactical Minimap (M)"
+          >M</button>
+        </div>
+
+        <div class="hud-panel minimap-card" data-el="minimapCard" aria-hidden="false">
+          <canvas
+            class="minimap-canvas"
+            width="${MINIMAP_SIZE_PX}"
+            height="${MINIMAP_SIZE_PX}"
+            data-el="minimapCanvas"
+            title="Tactical Minimap — Click or press M to toggle"
+          ></canvas>
+        </div>
+
         <aside class="hud-panel hud-sidebar hud-drawer-left" data-el="leftDrawer" aria-hidden="true">
           <div class="drawer-header">
             <span class="drawer-title">Mission Controls</span>
@@ -692,11 +759,33 @@ export class Hud {
       this.refresh(true)
     })
 
-    // Vision Lens selector + 'V' / 'H' hotkeys
+    // Vision Lens selector + 'V' / 'H' / 'M' hotkeys
     this._els.lensSelector.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-lens-btn]')
       if (!btn) return
       this.setLens(btn.dataset.lensBtn)
+    })
+
+    // Playable Traversal Mode pills (Free | Walk | Drive | Fly)
+    this._els.traversalPills?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-traversal-mode]')
+      if (!btn) return
+      this.cameraRig.setTraversalMode(btn.dataset.traversalMode)
+      this.refresh(true)
+      this.updateMinimap(true)
+    })
+
+    // Tactical Minimap toggle button & card click
+    this._els.minimapToggleBtn?.addEventListener('click', () => {
+      this.toggleMinimap()
+    })
+    this._els.minimapCanvas?.addEventListener('click', () => {
+      this.toggleMinimap()
+    })
+
+    this.kernel.events.on('camera:traversalModeChanged', () => {
+      this.refresh(true)
+      this.updateMinimap(true)
     })
 
     window.addEventListener('keydown', (e) => {
@@ -708,6 +797,8 @@ export class Hud {
         this.setLens(next.id)
       } else if (e.code === 'KeyH') {
         this.togglePhotoMode()
+      } else if (e.code === 'KeyM' && !e.repeat) {
+        this.toggleMinimap()
       }
     })
 
@@ -960,6 +1051,29 @@ export class Hud {
     // Camera presets dock sync
     for (const btn of this._els.presetDock.querySelectorAll('[data-preset]')) {
       btn.classList.toggle('active', btn.dataset.preset === cam.preset)
+    }
+
+    // Playable Traversal Mode pills & live speed badge sync
+    const activeTraversal = cam.traversalMode || this.cameraRig.traversalMode || 'free'
+    if (this._els.traversalPills) {
+      for (const btn of this._els.traversalPills.querySelectorAll('[data-traversal-mode]')) {
+        btn.classList.toggle('active', btn.dataset.traversalMode === activeTraversal)
+      }
+    }
+    if (this._els.traversalSpeed) {
+      const showSpeed = activeTraversal !== 'free'
+      this._els.traversalSpeed.classList.toggle('visible', showSpeed)
+      if (showSpeed) {
+        this._els.traversalSpeed.textContent = formatTraversalSpeedBadge(
+          activeTraversal,
+          cam.speedMs ?? this.cameraRig.speedMs ?? 0,
+          cam.altitude ?? 0,
+        )
+      }
+    }
+
+    if (force) {
+      this.minimap?.render(ws, now, true)
     }
 
     // Live telemetry entity list (update when left drawer open or forced)

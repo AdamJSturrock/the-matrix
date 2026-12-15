@@ -153,12 +153,44 @@ export const CAMERA_PRESETS = {
   },
 }
 
+export const TRAVERSAL_MODES = ['free', 'walk', 'drive', 'flight']
+
+const TRAVERSAL_MODE_ALIASES = {
+  free: 'free',
+  walk: 'walk',
+  drive: 'drive',
+  flight: 'flight',
+  fly: 'flight',
+}
+
+const WALK_EYE_HEIGHT = 1.75
+const WALK_SPEED_MS = 1.8
+const WALK_SPRINT_MS = 5.5
+const WALK_JUMP_VEL = 4.6
+const WALK_GRAVITY = -13.0
+
+const DRIVE_EYE_HEIGHT = 1.45
+const DRIVE_MAX_SPEED_MS = 38.0
+const DRIVE_BOOST_SPEED_MS = 65.0
+const DRIVE_MAX_REVERSE_MS = -12.0
+
+const FLIGHT_DEFAULT_SPEED_MS = 65.0
+const FLIGHT_MIN_SPEED_MS = 35.0
+const FLIGHT_MAX_SPEED_MS = 240.0
+const FLIGHT_MIN_AGL = 12.0
+const TRAVERSAL_EXIT_AGL = 2_500
+
+function normalizeHeadingDeg(yawRad) {
+  return (((-yawRad * 180) / Math.PI) % 360 + 360) % 360
+}
+
 /**
  * Floating-Origin Geodetic CameraRig.
  *
  * Maintains exact Float64 geodetic/ECEF camera state across 1.7 m -> 20,000 km altitude,
- * with logarithmic zoom, drag-to-look, WASD/QE free-flight, smooth preset transitions,
- * and live Ride-Along tracking onto any entity from `LiveTelemetrySim`.
+ * with logarithmic zoom, drag-to-look, WASD/QE free-flight, playable Walk / Drive / Flight
+ * traversal modes, smooth preset transitions, and live Ride-Along tracking onto any entity
+ * from `LiveTelemetrySim`.
  */
 export class CameraRig {
   constructor(camera, domElement, kernel) {
@@ -188,6 +220,27 @@ export class CameraRig {
     this.rideAlongPitchOffset = -0.22
     this.rideAlongZoom = 1.0
 
+    // Playable traversal mode state ('free' | 'walk' | 'drive' | 'flight')
+    this.traversalMode = 'free'
+    this.speedMs = 0
+    this.headingDeg = normalizeHeadingDeg(this.yaw)
+
+    this._walkBobPhase = 0
+    this._walkBobOffset = 0
+    this._walkSmoothElev = null
+    this._jumpOffset = 0
+    this._jumpVelY = 0
+    this._isGrounded = true
+
+    this._driveSpeed = 0
+    this._driveSmoothElev = null
+
+    this._flightSpeed = FLIGHT_DEFAULT_SPEED_MS
+    this._flightRoll = 0
+
+    this._wheelEscapeAgl = 0
+    this._prevCamECEF = null
+
     this._dragging = false
     this._panning = false
     this._lastX = 0
@@ -202,6 +255,11 @@ export class CameraRig {
     } else {
       this.applyPreset('valley', true)
     }
+
+    const wsCam = kernel.worldState.camera
+    wsCam.traversalMode = this.traversalMode
+    wsCam.speedMs = this.speedMs
+    wsCam.headingDeg = normalizeHeadingDeg(this.yaw)
   }
 
   _bindEvents() {
@@ -256,8 +314,33 @@ export class CameraRig {
         this.rideAlongZoom = clamp(this.rideAlongZoom * Math.exp(e.deltaY * 0.0012), 0.3, 8.0)
         return
       }
-      // Logarithmic zoom: effortless continuous cruise from 1.7 m to 24,000 km!
+
       const factor = Math.exp(e.deltaY * 0.0016)
+      if (this.traversalMode === 'walk' || this.traversalMode === 'drive') {
+        if (e.deltaY > 0) {
+          this._wheelEscapeAgl = Math.max(this._wheelEscapeAgl || 24, 24) * Math.exp(e.deltaY * 0.0045)
+          if (this._wheelEscapeAgl > TRAVERSAL_EXIT_AGL) {
+            const groundElev = this._sampleGroundElevation(this.latDeg, this.lonDeg)
+            this._wheelEscapeAgl = 0
+            this.setTraversalMode('free')
+            this.targetAltitude = clamp(groundElev + TRAVERSAL_EXIT_AGL + 100, TRAVERSAL_EXIT_AGL + 100, 24_000_000)
+          }
+        } else {
+          this._wheelEscapeAgl = 0
+        }
+        return
+      }
+
+      if (this.traversalMode === 'flight') {
+        const groundElev = this._sampleGroundElevation(this.latDeg, this.lonDeg)
+        this.targetAltitude = clamp(this.targetAltitude * factor, groundElev + FLIGHT_MIN_AGL, 24_000_000)
+        if (this.targetAltitude - groundElev > TRAVERSAL_EXIT_AGL) {
+          this.setTraversalMode('free')
+        }
+        return
+      }
+
+      // Logarithmic zoom: effortless continuous cruise from 1.7 m to 24,000 km!
       this.targetAltitude = clamp(this.targetAltitude * factor, 1.2, 24_000_000)
 
       // Gently tilt camera down toward planet center as user zooms into space
@@ -275,14 +358,20 @@ export class CameraRig {
     this._onKeyDown = (e) => {
       if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return
       const code = e.code
+      if (code === 'Space' && this.traversalMode === 'walk') {
+        e.preventDefault()
+      }
       this._keys.add(code)
 
-      // Number keys 1..5 switch presets, 6 toggles Ride-Along
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+
+      // Number keys 1..5 switch presets, G cycles traversal modes
       if (code === 'Digit1') this.applyPreset('street')
       if (code === 'Digit2') this.applyPreset('valley')
       if (code === 'Digit3') this.applyPreset('sky')
       if (code === 'Digit4') this.applyPreset('leo')
       if (code === 'Digit5') this.applyPreset('orbit')
+      if (code === 'KeyG' && !e.repeat) this.cycleTraversalMode()
       if (code === 'Escape' && this.rideAlongId) this.setRideAlong(null)
     }
 
@@ -297,6 +386,104 @@ export class CameraRig {
     el.addEventListener('contextmenu', this._onContextMenu)
     window.addEventListener('keydown', this._onKeyDown)
     window.addEventListener('keyup', this._onKeyUp)
+  }
+
+  _sampleGroundElevation(latDeg, lonDeg) {
+    const ws = this.kernel.worldState
+    const tide = ws.astronomy?.tideMeters ?? 0
+    let elev = 0
+    if (ws.planet?.mode === 'real-earth' && typeof ws.planet.sampleRealElevation === 'function') {
+      elev = ws.planet.sampleRealElevation(latDeg, lonDeg)
+    } else if (typeof ws.planet?.sampleLocalHeight === 'function') {
+      const ecef = latLonAltToECEF(latDeg, lonDeg, 0)
+      const local = this.anchorFrame.ecefToLocalMeters(ecef)
+      elev = ws.planet.sampleLocalHeight(local.x, local.z)
+    } else if (typeof ws.planet?.sampleElevationECEF === 'function') {
+      const raw = latLonAltToECEF(latDeg, lonDeg, 0)
+      const r = Math.hypot(raw.x, raw.y, raw.z) || R_EARTH
+      elev = ws.planet.sampleElevationECEF(raw.x / r, raw.y / r, raw.z / r, 15)
+    }
+    if (!Number.isFinite(elev)) elev = 0
+    return Math.max(tide, elev)
+  }
+
+  /**
+   * Switch playable traversal mode: 'free' | 'walk' | 'drive' | 'flight'.
+   */
+  setTraversalMode(mode, emit = true) {
+    const key = String(mode || 'free').trim().toLowerCase()
+    const next = TRAVERSAL_MODE_ALIASES[key] || 'free'
+    const prev = this.traversalMode
+    this.traversalMode = next
+    this._wheelEscapeAgl = 0
+
+    if (next !== 'free') {
+      if (this.rideAlongId) {
+        this.setRideAlong(null, false)
+      }
+      const groundElev = this._sampleGroundElevation(this.latDeg, this.lonDeg)
+      if (next === 'walk') {
+        this._jumpOffset = 0
+        this._jumpVelY = 0
+        this._isGrounded = true
+        this._walkBobPhase = 0
+        this._walkBobOffset = 0
+        this._walkSmoothElev = groundElev
+        this.targetAltitude = groundElev + WALK_EYE_HEIGHT
+        if (this.altitude > groundElev + 160) {
+          this.altitude = groundElev + 160
+        }
+        if (this.targetPitch < -0.55 || this.targetPitch > 0.55) {
+          this.targetPitch = 0.0
+        }
+      } else if (next === 'drive') {
+        this._driveSpeed = 0
+        this._driveSmoothElev = groundElev
+        this.targetAltitude = groundElev + DRIVE_EYE_HEIGHT
+        if (this.altitude > groundElev + 160) {
+          this.altitude = groundElev + 160
+        }
+        if (this.targetPitch < -0.35 || this.targetPitch > 0.35) {
+          this.targetPitch = -0.04
+        }
+      } else if (next === 'flight') {
+        this._flightSpeed = FLIGHT_DEFAULT_SPEED_MS
+        this._flightRoll = 0
+        const currentAgl = this.altitude - groundElev
+        if (currentAgl < 45) {
+          this.targetAltitude = groundElev + 85
+        } else if (currentAgl > TRAVERSAL_EXIT_AGL - 100) {
+          this.targetAltitude = groundElev + 280
+          if (this.altitude > groundElev + 900) {
+            this.altitude = groundElev + 900
+          }
+        } else {
+          this.targetAltitude = this.altitude
+        }
+        if (this.targetPitch < -0.45 || this.targetPitch > 0.45) {
+          this.targetPitch = -0.06
+        }
+      }
+    } else {
+      this._driveSpeed = 0
+      this._jumpOffset = 0
+      this._jumpVelY = 0
+      this._isGrounded = true
+      this._walkBobOffset = 0
+      this._flightRoll = 0
+    }
+
+    this.kernel.worldState.camera.traversalMode = next
+    if (emit && prev !== next) {
+      this.kernel.events.emit('camera:traversalModeChanged', { mode: next, previous: prev })
+    }
+    return next
+  }
+
+  cycleTraversalMode() {
+    const idx = TRAVERSAL_MODES.indexOf(this.traversalMode)
+    const next = TRAVERSAL_MODES[(idx + 1) % TRAVERSAL_MODES.length]
+    return this.setTraversalMode(next)
   }
 
   _panByPixels(dx, dy) {
@@ -340,6 +527,7 @@ export class CameraRig {
     const ws = this.kernel.worldState
     ws.planet.mode = 'real-earth'
     this.setRideAlong(null, false)
+    if (this.traversalMode !== 'free') this.setTraversalMode('free')
     this.activeDestination = `place:${place.name}`
     this.activePreset = 'sky'
 
@@ -380,6 +568,7 @@ export class CameraRig {
     const dest = REAL_EARTH_DESTINATIONS.find((d) => d.id === destId)
     if (!dest) return
     this.setRideAlong(null, false)
+    if (this.traversalMode !== 'free') this.setTraversalMode('free')
     this.activeDestination = dest.id
     this.activePreset = 'sky'
 
@@ -413,6 +602,7 @@ export class CameraRig {
     const preset = CAMERA_PRESETS[presetId]
     if (!preset) return
     this.setRideAlong(null, false)
+    if (this.traversalMode !== 'free') this.setTraversalMode('free')
     this.activePreset = presetId
 
     const ws = this.kernel.worldState
@@ -463,6 +653,7 @@ export class CameraRig {
     this.rideAlongId = entityId || null
     this.rideAlongZoom = 1.0
     if (this.rideAlongId) {
+      if (this.traversalMode !== 'free') this.setTraversalMode('free')
       this.activePreset = 'ride-along'
     }
     this.kernel.worldState.camera.rideAlongId = this.rideAlongId
@@ -523,27 +714,150 @@ export class CameraRig {
 
   update(dt) {
     const ws = this.kernel.worldState
+    const mode = this.traversalMode
+    let liveSpeedMs = 0
 
-    // Keyboard WASD / QE movement (auto-releases Ride-Along if user steers away)
+    // Keyboard & traversal-mode physics (auto-disabled during Ride-Along)
     if (!this.rideAlongId) {
-      const forward = (this._keys.has('KeyW') ? 1 : 0) - (this._keys.has('KeyS') ? 1 : 0)
-      const right = (this._keys.has('KeyD') ? 1 : 0) - (this._keys.has('KeyA') ? 1 : 0)
-      const vertical = (this._keys.has('KeyE') || this._keys.has('Space') ? 1 : 0) - (this._keys.has('KeyQ') ? 1 : 0)
-      const boost = this._keys.has('ShiftLeft') || this._keys.has('ShiftRight') ? 3.5 : 1.0
+      const forward =
+        (this._keys.has('KeyW') || this._keys.has('ArrowUp') ? 1 : 0) -
+        (this._keys.has('KeyS') || this._keys.has('ArrowDown') ? 1 : 0)
+      const right =
+        (this._keys.has('KeyD') || this._keys.has('ArrowRight') ? 1 : 0) -
+        (this._keys.has('KeyA') || this._keys.has('ArrowLeft') ? 1 : 0)
+      const shiftHeld = this._keys.has('ShiftLeft') || this._keys.has('ShiftRight')
 
-      if (forward !== 0 || right !== 0 || vertical !== 0) {
-        const horizSpeed = clamp(this.altitude * 0.85, 8, 2_500_000) * boost
-        const east = (-Math.sin(this.yaw) * forward + Math.cos(this.yaw) * right) * horizSpeed * dt
-        const north = (Math.cos(this.yaw) * forward + Math.sin(this.yaw) * right) * horizSpeed * dt
-        this._offsetGeodeticMeters(east, north)
+      if (mode === 'walk') {
+        const moveMag = Math.hypot(forward, right)
+        const fNorm = moveMag > 0 ? forward / moveMag : 0
+        const rNorm = moveMag > 0 ? right / moveMag : 0
+        const walkSpeed = shiftHeld ? WALK_SPRINT_MS : WALK_SPEED_MS
 
-        if (vertical !== 0) {
-          this.targetAltitude = clamp(
-            this.targetAltitude * Math.exp(vertical * dt * 1.45 * boost),
-            1.2,
-            24_000_000,
-          )
+        if (moveMag > 0) {
+          this._wheelEscapeAgl = 0
+          const east = (-Math.sin(this.yaw) * fNorm + Math.cos(this.yaw) * rNorm) * walkSpeed * dt
+          const north = (Math.cos(this.yaw) * fNorm + Math.sin(this.yaw) * rNorm) * walkSpeed * dt
+          this._offsetGeodeticMeters(east, north)
+          liveSpeedMs = walkSpeed
         }
+
+        // Jump physics (Space: vY = 4.6 m/s, gravity = -13 m/s²)
+        if (this._keys.has('Space') && this._isGrounded) {
+          this._jumpVelY = WALK_JUMP_VEL
+          this._isGrounded = false
+        }
+        if (!this._isGrounded || this._jumpOffset > 0 || this._jumpVelY > 0) {
+          this._jumpVelY += WALK_GRAVITY * dt
+          this._jumpOffset += this._jumpVelY * dt
+          if (this._jumpOffset <= 0) {
+            this._jumpOffset = 0
+            this._jumpVelY = 0
+            this._isGrounded = true
+          }
+        }
+
+        // Natural subtle sinusoidal walking bob while moving on ground
+        const isWalking = moveMag > 0 && this._isGrounded
+        let targetBob = 0
+        if (isWalking) {
+          const bobFreq = shiftHeld ? 11.5 : 8.2
+          const bobAmp = shiftHeld ? 0.072 : 0.044
+          this._walkBobPhase += dt * bobFreq
+          targetBob = Math.sin(this._walkBobPhase) * bobAmp
+        }
+        this._walkBobOffset = lerp(this._walkBobOffset, targetBob, 1 - Math.exp(-dt * 14))
+        this._flightRoll = lerp(this._flightRoll, 0, 1 - Math.exp(-dt * 8))
+      } else if (mode === 'drive') {
+        const maxSpeed = shiftHeld ? DRIVE_BOOST_SPEED_MS : DRIVE_MAX_SPEED_MS
+        if (forward > 0) {
+          this._wheelEscapeAgl = 0
+          const accel = this._driveSpeed < 0 ? 30.0 : shiftHeld ? 26.0 : 15.5
+          this._driveSpeed = Math.min(maxSpeed, this._driveSpeed + accel * dt)
+        } else if (forward < 0) {
+          this._wheelEscapeAgl = 0
+          if (this._driveSpeed > 0.5) {
+            this._driveSpeed = Math.max(0, this._driveSpeed - 32.0 * dt)
+          } else {
+            this._driveSpeed = Math.max(DRIVE_MAX_REVERSE_MS, this._driveSpeed - 10.0 * dt)
+          }
+        } else {
+          // Gentle coasting friction
+          this._driveSpeed *= Math.exp(-dt * 0.92)
+          if (Math.abs(this._driveSpeed) < 0.08) this._driveSpeed = 0
+        }
+        if (!shiftHeld && this._driveSpeed > DRIVE_MAX_SPEED_MS) {
+          this._driveSpeed = lerp(this._driveSpeed, DRIVE_MAX_SPEED_MS, 1 - Math.exp(-dt * 2.2))
+        }
+
+        // Smooth steering proportional to speed (A/D turns heading rate)
+        if (right !== 0 && Math.abs(this._driveSpeed) > 0.15) {
+          const absSpd = Math.abs(this._driveSpeed)
+          const speedFactor = clamp(absSpd / 14.0, 0.16, 1.0)
+          const highSpeedTaper = 1 / (1 + Math.max(0, absSpd - 22.0) * 0.022)
+          const dirSign = this._driveSpeed >= 0 ? 1 : -1
+          const turnRate = 1.65 * speedFactor * highSpeedTaper
+          this.targetYaw -= right * dirSign * turnRate * dt
+        }
+
+        if (Math.abs(this._driveSpeed) > 0.02) {
+          const east = -Math.sin(this.yaw) * this._driveSpeed * dt
+          const north = Math.cos(this.yaw) * this._driveSpeed * dt
+          this._offsetGeodeticMeters(east, north)
+        }
+        liveSpeedMs = Math.abs(this._driveSpeed)
+        this._flightRoll = lerp(this._flightRoll, 0, 1 - Math.exp(-dt * 8))
+      } else if (mode === 'flight') {
+        const pitchInput = (this._keys.has('KeyE') ? 1 : 0) - (this._keys.has('KeyQ') ? 1 : 0)
+
+        // Throttle 35..240 m/s + Shift afterburner
+        if (shiftHeld) {
+          this._flightSpeed = clamp(this._flightSpeed + 85.0 * dt, FLIGHT_MIN_SPEED_MS, FLIGHT_MAX_SPEED_MS)
+        } else if (forward !== 0) {
+          this._flightSpeed = clamp(this._flightSpeed + forward * 55.0 * dt, FLIGHT_MIN_SPEED_MS, FLIGHT_MAX_SPEED_MS)
+        }
+
+        // Yaw turning with subtle visual roll banking
+        if (right !== 0) {
+          this.targetYaw -= right * 0.85 * dt
+        }
+        const targetRoll = clamp(right * 0.42, -0.45, 0.45)
+        this._flightRoll = lerp(this._flightRoll, targetRoll, 1 - Math.exp(-dt * 5.5))
+
+        // Q/E pitch climb/dive (mouse-drag also modifies targetPitch directly)
+        if (pitchInput !== 0) {
+          this.targetPitch = clamp(this.targetPitch + pitchInput * 0.72 * dt, -0.75, 0.75)
+        }
+
+        // Advance along 3D flight velocity vector
+        const cosP = Math.cos(this.pitch)
+        const sinP = Math.sin(this.pitch)
+        const horizSpeed = this._flightSpeed * cosP
+        const vertSpeed = this._flightSpeed * sinP
+        const east = -Math.sin(this.yaw) * horizSpeed * dt
+        const north = Math.cos(this.yaw) * horizSpeed * dt
+        this._offsetGeodeticMeters(east, north)
+        this.targetAltitude = clamp(this.targetAltitude + vertSpeed * dt, FLIGHT_MIN_AGL, 24_000_000)
+        liveSpeedMs = this._flightSpeed
+      } else {
+        // Default 'free' mode — unchanged logarithmic Earth-to-Street navigation
+        const vertical = (this._keys.has('KeyE') || this._keys.has('Space') ? 1 : 0) - (this._keys.has('KeyQ') ? 1 : 0)
+        const boost = shiftHeld ? 3.5 : 1.0
+
+        if (forward !== 0 || right !== 0 || vertical !== 0) {
+          const horizSpeed = clamp(this.altitude * 0.85, 8, 2_500_000) * boost
+          const east = (-Math.sin(this.yaw) * forward + Math.cos(this.yaw) * right) * horizSpeed * dt
+          const north = (Math.cos(this.yaw) * forward + Math.sin(this.yaw) * right) * horizSpeed * dt
+          this._offsetGeodeticMeters(east, north)
+
+          if (vertical !== 0) {
+            this.targetAltitude = clamp(
+              this.targetAltitude * Math.exp(vertical * dt * 1.45 * boost),
+              1.2,
+              24_000_000,
+            )
+          }
+        }
+        this._flightRoll = lerp(this._flightRoll, 0, 1 - Math.exp(-dt * 8))
       }
     }
 
@@ -594,6 +908,11 @@ export class CameraRig {
       const len = Math.hypot(dx, dy, dz) || 1
       lookDirECEF = { x: dx / len, y: dy / len, z: dz / len }
       upDirECEF = enu.up
+
+      const lookE = lookDirECEF.x * enu.east.x + lookDirECEF.y * enu.east.y + lookDirECEF.z * enu.east.z
+      const lookN = lookDirECEF.x * enu.north.x + lookDirECEF.y * enu.north.y + lookDirECEF.z * enu.north.z
+      this.headingDeg = ((Math.atan2(lookE, lookN) * 180) / Math.PI + 360) % 360
+      liveSpeedMs = Number.isFinite(entity.speedMs) ? entity.speedMs : 0
     } else {
       if (this.rideAlongId && !entity) {
         this.setRideAlong(null)
@@ -602,6 +921,7 @@ export class CameraRig {
       // Inertial / Sun-locked Orbit mode: drift camera westward at Earth's sidereal spin rate
       // so the orbital camera stays inertial relative to the Sun & stars while Earth rotates Eastward!
       if (
+        this.traversalMode === 'free' &&
         ws.toggles?.inertialOrbit &&
         this.altitude > 2_000_000 &&
         !ws.paused &&
@@ -614,29 +934,76 @@ export class CameraRig {
         this.targetLonDeg = wrapLonDeg(this.targetLonDeg + dLon)
       }
 
-      // Smooth exponential damping across both spatial & log-altitude axes (shortest-arc longitude)
-      const smooth = 1 - Math.exp(-dt * 6.5)
-      this.latDeg = lerp(this.latDeg, this.targetLatDeg, smooth)
+      // Smooth exponential damping across spatial, orientation & altitude axes
+      const isGroundTraversal = this.traversalMode === 'walk' || this.traversalMode === 'drive'
+      const posSmooth = 1 - Math.exp(-dt * (isGroundTraversal ? 15.0 : this.traversalMode === 'flight' ? 11.0 : 6.5))
+      const rotSmooth = 1 - Math.exp(-dt * (isGroundTraversal ? 14.0 : this.traversalMode === 'flight' ? 10.0 : 6.5))
+
+      this.latDeg = lerp(this.latDeg, this.targetLatDeg, posSmooth)
       const lonDiff = wrapLonDeg(this.targetLonDeg - this.lonDeg)
-      this.lonDeg = wrapLonDeg(this.lonDeg + lonDiff * smooth)
+      this.lonDeg = wrapLonDeg(this.lonDeg + lonDiff * posSmooth)
+      this.yaw = lerp(this.yaw, this.targetYaw, rotSmooth)
+      this.pitch = lerp(this.pitch, this.targetPitch, rotSmooth)
 
-      const logAlt = lerp(Math.log(Math.max(1, this.altitude)), Math.log(Math.max(1, this.targetAltitude)), smooth)
-      this.altitude = Math.exp(logAlt)
+      if (this.traversalMode === 'walk') {
+        const groundElev = this._sampleGroundElevation(this.latDeg, this.lonDeg)
+        if (this._walkSmoothElev === null) this._walkSmoothElev = groundElev
+        this._walkSmoothElev = lerp(this._walkSmoothElev, groundElev, 1 - Math.exp(-dt * 14.0))
+        const desiredAlt = Math.max(groundElev + 1.5, this._walkSmoothElev + WALK_EYE_HEIGHT) + this._jumpOffset + this._walkBobOffset
+        this.targetAltitude = desiredAlt
+        if (Math.abs(this.altitude - desiredAlt) > 16) {
+          const swoop = 1 - Math.exp(-dt * 7.5)
+          const logAlt = lerp(Math.log(Math.max(1, this.altitude)), Math.log(Math.max(1, desiredAlt)), swoop)
+          this.altitude = Math.exp(logAlt)
+        } else {
+          this.altitude = lerp(this.altitude, desiredAlt, 1 - Math.exp(-dt * 20.0))
+        }
+      } else if (this.traversalMode === 'drive') {
+        const groundElev = this._sampleGroundElevation(this.latDeg, this.lonDeg)
+        if (this._driveSmoothElev === null) this._driveSmoothElev = groundElev
+        this._driveSmoothElev = lerp(this._driveSmoothElev, groundElev, 1 - Math.exp(-dt * 9.0))
+        const desiredAlt = Math.max(groundElev + 1.25, this._driveSmoothElev + DRIVE_EYE_HEIGHT)
+        this.targetAltitude = desiredAlt
+        if (Math.abs(this.altitude - desiredAlt) > 16) {
+          const swoop = 1 - Math.exp(-dt * 7.5)
+          const logAlt = lerp(Math.log(Math.max(1, this.altitude)), Math.log(Math.max(1, desiredAlt)), swoop)
+          this.altitude = Math.exp(logAlt)
+        } else {
+          this.altitude = lerp(this.altitude, desiredAlt, 1 - Math.exp(-dt * 14.0))
+        }
+      } else if (this.traversalMode === 'flight') {
+        const groundElev = this._sampleGroundElevation(this.latDeg, this.lonDeg)
+        const minFlightAlt = groundElev + FLIGHT_MIN_AGL
+        if (this.targetAltitude < minFlightAlt) {
+          this.targetAltitude = minFlightAlt
+          if (this.targetPitch < 0) {
+            this.targetPitch = lerp(this.targetPitch, 0.04, 1 - Math.exp(-dt * 6.0))
+          }
+        }
+        const altSmooth = 1 - Math.exp(-dt * 9.0)
+        this.altitude = Math.max(minFlightAlt, lerp(this.altitude, this.targetAltitude, altSmooth))
 
-      this.yaw = lerp(this.yaw, this.targetYaw, smooth)
-      this.pitch = lerp(this.pitch, this.targetPitch, smooth)
+        // Auto-release back to 'free' mode if aircraft climbs past 2,500 m AGL
+        if (this.altitude - groundElev > TRAVERSAL_EXIT_AGL && this.targetAltitude - groundElev > TRAVERSAL_EXIT_AGL) {
+          this.setTraversalMode('free')
+        }
+      } else {
+        const smooth = 1 - Math.exp(-dt * 6.5)
+        const logAlt = lerp(Math.log(Math.max(1, this.altitude)), Math.log(Math.max(1, this.targetAltitude)), smooth)
+        this.altitude = Math.exp(logAlt)
 
-      // Keep camera above the REAL 6,371 km spherical terrain ANYWHERE on Earth!
-      const rawECEF = latLonAltToECEF(this.latDeg, this.lonDeg, this.altitude)
-      if (this.altitude < 12_000) {
-        const rawR = Math.hypot(rawECEF.x, rawECEF.y, rawECEF.z) || R_EARTH
-        const surfElev = ws.planet.sampleElevationECEF
-          ? ws.planet.sampleElevationECEF(rawECEF.x / rawR, rawECEF.y / rawR, rawECEF.z / rawR, 15)
-          : 0
-        const minAlt = Math.max(ws.astronomy.tideMeters ?? 0, surfElev) + 1.6
-        if (this.altitude < minAlt) {
-          this.altitude = minAlt
-          this.targetAltitude = Math.max(this.targetAltitude, minAlt)
+        // Keep camera above the REAL 6,371 km spherical terrain ANYWHERE on Earth!
+        const rawECEF = latLonAltToECEF(this.latDeg, this.lonDeg, this.altitude)
+        if (this.altitude < 12_000) {
+          const rawR = Math.hypot(rawECEF.x, rawECEF.y, rawECEF.z) || R_EARTH
+          const surfElev = ws.planet.sampleElevationECEF
+            ? ws.planet.sampleElevationECEF(rawECEF.x / rawR, rawECEF.y / rawR, rawECEF.z / rawR, 15)
+            : 0
+          const minAlt = Math.max(ws.astronomy.tideMeters ?? 0, surfElev) + 1.6
+          if (this.altitude < minAlt) {
+            this.altitude = minAlt
+            this.targetAltitude = Math.max(this.targetAltitude, minAlt)
+          }
         }
       }
 
@@ -656,7 +1023,39 @@ export class CameraRig {
         z: enu.east.z * fwdE + enu.north.z * fwdN + enu.up.z * fwdU,
       }
       upDirECEF = enu.up
+
+      // Apply subtle visual roll banking during Flight turns
+      if (Math.abs(this._flightRoll) > 1e-4) {
+        const rx = lookDirECEF.y * enu.up.z - lookDirECEF.z * enu.up.y
+        const ry = lookDirECEF.z * enu.up.x - lookDirECEF.x * enu.up.z
+        const rz = lookDirECEF.x * enu.up.y - lookDirECEF.y * enu.up.x
+        const rLen = Math.hypot(rx, ry, rz) || 1
+        const cr = Math.cos(this._flightRoll)
+        const sr = Math.sin(this._flightRoll)
+        upDirECEF = {
+          x: enu.up.x * cr + (rx / rLen) * sr,
+          y: enu.up.y * cr + (ry / rLen) * sr,
+          z: enu.up.z * cr + (rz / rLen) * sr,
+        }
+      }
+
+      this.headingDeg = normalizeHeadingDeg(this.yaw)
+
+      if (this.traversalMode === 'free' && this._prevCamECEF && dt > 1e-4) {
+        const dist = Math.hypot(
+          camECEF.x - this._prevCamECEF.x,
+          camECEF.y - this._prevCamECEF.y,
+          camECEF.z - this._prevCamECEF.z,
+        )
+        liveSpeedMs = dist / dt
+      }
     }
+
+    this._prevCamECEF = camECEF
+    this.speedMs =
+      this.traversalMode === 'free'
+        ? lerp(this.speedMs, liveSpeedMs, 1 - Math.exp(-dt * 8))
+        : liveSpeedMs
 
     // Apply orientation in Scene space (camera stays at (0,0,0)!)
     this.anchorFrame.ecefDirToScene(lookDirECEF, this._lookVec).normalize()
@@ -685,6 +1084,9 @@ export class CameraRig {
     ws.camera.localPos = localPos
     ws.camera.preset = this.activePreset
     ws.camera.rideAlongId = this.rideAlongId
+    ws.camera.traversalMode = this.traversalMode
+    ws.camera.speedMs = this.speedMs
+    ws.camera.headingDeg = this.headingDeg
     ws.camera.near = near
     ws.camera.far = far
   }
