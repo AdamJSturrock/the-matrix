@@ -453,7 +453,7 @@ export class Minimap {
         if (!p.inBounds) continue
         const h = Number(b.h) || 12
         const s = h > 80 ? 3.2 : h > 30 ? 2.4 : 1.7
-        ctx.fillStyle = h > 80 ? 'rgba(56, 189, 248, 0.34)' : 'rgba(148, 226, 200, 0.2)'
+        ctx.fillStyle = h > 80 ? 'rgba(56, 189, 248, 0.44)' : 'rgba(148, 226, 200, 0.28)'
         ctx.fillRect(p.x - s * 0.5, p.y - s * 0.5, s, s)
       }
     }
@@ -465,8 +465,8 @@ export class Minimap {
         const p0 = projectLocalToMinimap(lat0, lon0, camLat, camLon, headingDeg, spanMeters, size)
         const p1 = projectLocalToMinimap(lat1, lon1, camLat, camLon, headingDeg, spanMeters, size)
         if (!p0.inBounds && !p1.inBounds) continue
-        ctx.strokeStyle = weight > 1.5 ? 'rgba(56, 189, 248, 0.65)' : 'rgba(148, 226, 200, 0.36)'
-        ctx.lineWidth = weight > 1.5 ? 1.5 : 0.9
+        ctx.strokeStyle = weight > 1.5 ? 'rgba(56, 189, 248, 0.86)' : 'rgba(148, 226, 200, 0.54)'
+        ctx.lineWidth = weight > 1.5 ? 1.65 : 1.05
         ctx.beginPath()
         ctx.moveTo(p0.x, p0.y)
         ctx.lineTo(p1.x, p1.y)
@@ -509,8 +509,8 @@ export class Minimap {
         if (!p0.inBounds && !p1.inBounds) continue
         const halfW = arr[i + 4]
         const isMajor = halfW > 0.0045
-        ctx.strokeStyle = isMajor ? 'rgba(56, 189, 248, 0.62)' : 'rgba(148, 226, 200, 0.34)'
-        ctx.lineWidth = isMajor ? 1.45 : 0.85
+        ctx.strokeStyle = isMajor ? 'rgba(56, 189, 248, 0.84)' : 'rgba(148, 226, 200, 0.50)'
+        ctx.lineWidth = isMajor ? 1.6 : 1.0
         ctx.beginPath()
         ctx.moveTo(p0.x, p0.y)
         ctx.lineTo(p1.x, p1.y)

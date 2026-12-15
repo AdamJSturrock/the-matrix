@@ -381,17 +381,17 @@ export function evaluateOceanWaterTSL({
   )
   const shimmerFactor = mix(float(0.36), float(1.70), waveSparkle)
 
-  const warmAmberCol = vec3(1.0, 0.68, 0.28)
-  const coolWhiteCol = vec3(0.86, 0.93, 1.0)
+  const warmAmberCol = vec3(1.0, 0.66, 0.24)
+  const coolWhiteCol = vec3(0.84, 0.92, 1.0)
   const coolMix = clamp(
-    smoothstep(0.50, 0.90, oct1.x.mul(0.55).add(waveSparkle.mul(0.45)))
-      .mul(0.48)
+    smoothstep(0.48, 0.88, oct1.x.mul(0.55).add(waveSparkle.mul(0.45)))
+      .mul(0.46)
       .add(smoothstep(0.55, 0.95, cityLightSignal).mul(0.24)),
     0.0,
     0.62,
   )
   const cityReflTint = mix(warmAmberCol, coolWhiteCol, coolMix)
-  const fresnelCity = mix(float(0.22), float(1.0), clamp(fresnel.mul(1.85), 0.0, 1.0))
+  const fresnelCity = mix(float(0.32), float(1.0), clamp(fresnel.mul(1.85), 0.0, 1.0))
 
   const cityWaterRefl = cityReflTint
     .mul(cityLightBoost)
@@ -401,7 +401,15 @@ export function evaluateOceanWaterTSL({
     .mul(cityReflAltFade)
     .mul(nightMask)
     .mul(foamDamp)
-    .mul(1.9)
+    .mul(2.35)
+
+  // Subtle dark-water night wave-crest sheen so offshore bays/oceans show live animated ripples at night
+  const nightWaveSheen = vec3(0.06, 0.12, 0.22)
+    .mul(pow(clamp(waveTilt.mul(2.4).add(0.42), 0.0, 1.0), 3.0))
+    .mul(fadeSwell)
+    .mul(nightMask)
+    .mul(foamDamp)
+    .mul(0.65)
 
   // Subtle daytime coastal water darkening/occlusion along busy urban shorelines (depthShelf < 8 m)
   const urbanShoreAltFade = float(1.0).sub(smoothstep(6000.0, 22000.0, camAlt))
@@ -433,7 +441,7 @@ export function evaluateOceanWaterTSL({
     .mul(fresnel)
     .mul(mix(float(0.16), float(0.64), dayLit))
     .mul(foamDamp)
-  const emissive = oceanSkyFill.add(skyRefl).add(sunGlint).add(cityWaterRefl)
+  const emissive = oceanSkyFill.add(skyRefl).add(sunGlint).add(cityWaterRefl).add(nightWaveSheen)
 
   return { waterMask, color, roughness, emissive }
 }

@@ -1433,6 +1433,9 @@ export class RealCitySystem extends Subsystem {
       const baseH = Math.max(0, Number(props.render_min_height ?? props.min_height ?? 0))
       const height = Number.isFinite(rawH) && rawH > 0 ? clampJS(rawH, 5, 900) : 10
       if (height <= baseH + 1) continue
+      // Skip thin disconnected elevated building:part slabs/skybridges (render_min_height > 3.5 m & thin span)
+      // that float in mid-air across streets when OSM omits structural piers/columns!
+      if (baseH > 3.5 && height - baseH < 16) continue
       features.push({ f, props, height, baseH })
     }
     if (features.length === 0) return { geo: null, count: 0, minimapBuildings: [] }
@@ -1537,9 +1540,11 @@ export class RealCitySystem extends Subsystem {
           if (ve > maxGroundElev) maxGroundElev = ve
         }
       }
-      // Roof sits at true street height (maxGroundElev); foundation sinks 12m below lowest corner so hillside buildings NEVER float
+      // Roof sits at true street height (maxGroundElev); foundation always sinks 12m below lowest corner
+      // (even for tall render_min_height upper tower parts whose lower podium may sit across a tile boundary)
+      // so hillside buildings & stepped skyscraper setbacks NEVER float in mid-air!
       const roofBase = maxGroundElev
-      const bottomElev = minGroundElev + baseH - (baseH === 0 ? 12.0 : 0)
+      const bottomElev = minGroundElev - 12.0
       const topElev = roofBase + height
       const yLocalBot = bottomElev - roofBase
       const yLocalTop = height
@@ -2211,10 +2216,11 @@ export class RealCitySystem extends Subsystem {
         // 2) Raised concrete/stone sidewalks (+0.14 m curb step, 2.2 m wide each side) on urban streets
         let outerSpanM = halfW
         let edgeBaseH = 0.0
-        if (hasSidewalks && vertCount + pts.length * 8 <= MAX_VERTS_PER_MESH - 1500) {
+        if (hasSidewalks && vertCount + pts.length * 12 <= MAX_VERTS_PER_MESH - 1500) {
           const curbInnerM = halfW
           const curbTopM = halfW + CURB_BEVEL_M
           const swOuterM = curbTopM + SIDEWALK_WIDTH_M
+          const swSkirtDropM = -0.45
           outerSpanM = swOuterM
           edgeBaseH = CURB_HEIGHT_M
 
@@ -2270,6 +2276,34 @@ export class RealCitySystem extends Subsystem {
             0.0,
           )
 
+          // Left outer foundation skirt (seals raised sidewalk flush into sloped DEM/plazas with zero under-curb gap!)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            2.0,
+            (p, m) => {
+              const s = swOuterM * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * swSkirtDropM,
+                p.py - m.ry * s + p.upY * swSkirtDropM,
+                p.pz - m.rz * s + p.upZ * swSkirtDropM,
+              ]
+            },
+            (p, m) => {
+              const s = swOuterM * m.invCosHalf
+              return [
+                p.px - m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py - m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz - m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            minusRightNormal,
+            0.0,
+            1.0,
+          )
+
           // Right vertical curb riser (facing -Right toward street: A=Bottom, B=Top)
           emitRibbonStrip(
             pts,
@@ -2320,6 +2354,34 @@ export class RealCitySystem extends Subsystem {
             upNormal,
             0.0,
             1.0,
+          )
+
+          // Right outer foundation skirt (seals raised sidewalk flush into sloped DEM/plazas with zero under-curb gap!)
+          emitRibbonStrip(
+            pts,
+            miters,
+            tier,
+            isBridge,
+            2.0,
+            (p, m) => {
+              const s = swOuterM * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * CURB_HEIGHT_M,
+                p.py + m.ry * s + p.upY * CURB_HEIGHT_M,
+                p.pz + m.rz * s + p.upZ * CURB_HEIGHT_M,
+              ]
+            },
+            (p, m) => {
+              const s = swOuterM * m.invCosHalf
+              return [
+                p.px + m.rx * s + p.upX * swSkirtDropM,
+                p.py + m.ry * s + p.upY * swSkirtDropM,
+                p.pz + m.rz * s + p.upZ * swSkirtDropM,
+              ]
+            },
+            plusRightNormal,
+            1.0,
+            0.0,
           )
         }
 

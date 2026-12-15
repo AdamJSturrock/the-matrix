@@ -31,6 +31,7 @@ import {
 
 const MAX_MERC_LAT = 85.05112878
 const MAX_DEM_ZOOM = 14
+const MAX_NIGHT_ZOOM = 8
 const MICRO_WRAP_METERS = 256.0
 
 /** Fast periodic 3D sin/fract value noise (zero textures, zero camera swimming, zero tile seams) */
@@ -253,6 +254,8 @@ export class RealEarthQuadtree {
     const blackPx = new Uint8Array([0, 0, 0, 255])
     this._blackTex = new THREE.DataTexture(blackPx, 1, 1)
     this._blackTex.needsUpdate = true
+    this._nightTexCache = new Map()
+    this._nightTexResolved = new Map()
 
     // Shared 1x1 dry-land fallback bathymetry texture when a tile has no DEM yet
     const dryBathyPx = new Uint8Array([0, 0, 0, 0])
@@ -495,7 +498,7 @@ export class RealEarthQuadtree {
     return caps
   }
 
-  _createTileMaterial(satTex, nightTex = null, bathyTex = null, demUvTransform = null) {
+  _createTileMaterial(satTex, nightTex = null, bathyTex = null, demUvTransform = null, nightUvTransform = null) {
     const mat = new THREE.MeshStandardNodeMaterial({
       roughness: 0.86,
       metalness: 0.04,
@@ -509,10 +512,12 @@ export class RealEarthQuadtree {
     const activeNightTex = nightTex || this._blackTex
     const activeBathyTex = bathyTex || this._defaultBathyTex
     const uDemUvTransform = uniform(demUvTransform || new THREE.Vector4(0, 0, 1, 1))
+    const uNightUvTransform = uniform(nightUvTransform || new THREE.Vector4(0, 0, 1, 1))
 
     const bathyUv = vUv.mul(uDemUvTransform.zw).add(uDemUvTransform.xy)
+    const nightUv = vUv.mul(uNightUvTransform.zw).add(uNightUvTransform.xy)
     const satRgb = texture(satTex, vUv).rgb
-    const nightSample = texture(activeNightTex, vUv).rgb
+    const nightSample = texture(activeNightTex, nightUv).rgb
     const bathySample = texture(activeBathyTex, bathyUv)
     const camDist = positionWorld.length()
     const wPos = positionWorld.add(this._uCamOffsetMod)
@@ -540,8 +545,17 @@ export class RealEarthQuadtree {
       tideMeters: this._uTideMeters,
       waterVisible: this._uWaterVisible,
       nightRgb: nightSample,
-      sampleNightRefl: (reflUvOffset) =>
-        texture(activeNightTex, clamp(vUv.add(reflUvOffset), vec2(0.002, 0.002), vec2(0.998, 0.998))).rgb,
+      sampleNightRefl: (reflUvOffset) => {
+        // Wave-rippled shoreline reach in VIIRS tile UV space so nearshore bays/harbors reflect adjacent lit cities
+        const shift = reflUvOffset.mul(0.24)
+        const uvC = clamp(nightUv.add(shift), vec2(0.002, 0.002), vec2(0.998, 0.998))
+        const uvW = clamp(nightUv.add(shift).add(vec2(-0.0085, 0.004)), vec2(0.002, 0.002), vec2(0.998, 0.998))
+        const uvE = clamp(nightUv.add(shift).add(vec2(0.0085, -0.004)), vec2(0.002, 0.002), vec2(0.998, 0.998))
+        const sC = texture(activeNightTex, uvC).rgb
+        const sW = texture(activeNightTex, uvW).rgb
+        const sE = texture(activeNightTex, uvE).rgb
+        return max(sC, max(sW, sE).mul(0.88))
+      },
     })
 
     // Compute micro-PBR land detail ONCE and share across colorNode & roughnessNode
@@ -583,11 +597,13 @@ export class RealEarthQuadtree {
       const landSkyFill = satRgb.mul(dayLit.mul(0.36).add(0.025))
 
       // REAL NASA VIIRS Black Marble city lights on Earth's night side!
+      // Close up (<380 m) real 3D buildings & streetlights lead; across the bay & from Sky/LEO/Orbit VIIRS glows warmly!
       const viirsLuma = dot(nightSample, vec3(0.3, 0.59, 0.11))
-      const cityGlow = vec3(1.0, 0.76, 0.4).mul(pow(viirsLuma, 0.78)).mul(nightMask).mul(2.35)
+      const closeGroundFade = mix(smoothstep(380.0, 2600.0, camDist), float(1.0), smoothstep(4000.0, 18000.0, this._uCamAlt))
+      const cityGlow = vec3(1.0, 0.76, 0.4).mul(pow(viirsLuma, 0.78)).mul(nightMask).mul(2.35).mul(closeGroundFade)
       // At low altitude (<35 km), damp static un-rippled VIIRS coastal bleed on water so animated shimmering cityWaterRefl leads
       const lowAltWaterRefl = float(1.0).sub(smoothstep(16000.0, 35000.0, this._uCamAlt))
-      const staticCityWaterDamp = float(1.0).sub(ocean.waterMask.mul(lowAltWaterRefl).mul(0.72))
+      const staticCityWaterDamp = float(1.0).sub(ocean.waterMask.mul(lowAltWaterRefl).mul(0.88))
 
       // Softened natural ISS-style twilight terminator band along Earth's curved horizon from LEO & Orbit
       const spaceVis = smoothstep(18000.0, 95000.0, this._uCamAlt)
@@ -814,6 +830,47 @@ export class RealEarthQuadtree {
     }
   }
 
+  _getOrFetchNightTex(nightZ, nightX, nightY) {
+    const key = `${nightZ}/${nightX}/${nightY}`
+    if (this._nightTexResolved.has(key)) {
+      return Promise.resolve(this._nightTexResolved.get(key))
+    }
+    if (this._nightTexCache.has(key)) {
+      return this._nightTexCache.get(key)
+    }
+    const url = `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Night_Lights/default/2016-01-01/GoogleMapsCompatible_Level8/${nightZ}/${nightY}/${nightX}.png`
+    const promise = fetch(url, { mode: 'cors', credentials: 'omit' })
+      .then((res) => (res && res.ok ? res.blob() : null))
+      .then((blob) => (blob ? createImageBitmap(blob) : null))
+      .then((bitmap) => {
+        if (!bitmap) return null
+        const tex = new THREE.Texture(bitmap)
+        tex.colorSpace = THREE.SRGBColorSpace
+        tex.wrapS = THREE.ClampToEdgeWrapping
+        tex.wrapT = THREE.ClampToEdgeWrapping
+        tex.minFilter = THREE.LinearFilter
+        tex.magFilter = THREE.LinearFilter
+        tex.generateMipmaps = false
+        tex.needsUpdate = true
+        // Cap cache at 48 shared VIIRS tiles so long flights never leak GPU memory
+        if (this._nightTexResolved.size >= 48) {
+          const oldestKey = this._nightTexResolved.keys().next().value
+          const oldestTex = this._nightTexResolved.get(oldestKey)
+          this._nightTexResolved.delete(oldestKey)
+          this._nightTexCache.delete(oldestKey)
+          if (oldestTex) {
+            oldestTex.image?.close?.()
+            oldestTex.dispose()
+          }
+        }
+        this._nightTexResolved.set(key, tex)
+        return tex
+      })
+      .catch(() => null)
+    this._nightTexCache.set(key, promise)
+    return promise
+  }
+
   async _startTileFetch(rec) {
     rec.status = 'loading'
     this._inFlight++
@@ -832,11 +889,14 @@ export class RealEarthQuadtree {
       ? null
       : `https://elevation-tiles-prod.s3.amazonaws.com/terrarium/${demZ}/${demX}/${demY}.png`
 
-    // Real NASA GIBS VIIRS Night Lights (levels 0..5 globally — 500m/px native res, saves 33% HTTP calls at z6..z8!)
-    const fetchNight = z <= 5
-    const nightUrl = fetchNight
-      ? `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Night_Lights/default/2016-01-01/GoogleMapsCompatible_Level8/${z}/${ty}/${tx}.png`
-      : null
+    // Real NASA GIBS VIIRS Night Lights (levels 0..8 globally, ~500m/px native res):
+    // Cache at MAX_NIGHT_ZOOM=8 and reuse via UV sub-rect transform across ALL z=9..18 street/waterfront tiles!
+    const nightZ = Math.min(z, MAX_NIGHT_ZOOM)
+    const nightShift = z - nightZ
+    const nightX = tx >> nightShift
+    const nightY = ty >> nightShift
+    const nightUvTransform = computeDemUvTransform(z, tx, ty, MAX_NIGHT_ZOOM)
+    const nightPromise = this._getOrFetchNightTex(nightZ, nightX, nightY)
 
     try {
       // Always fetch Esri World_Imagery primary for 100% consistent crisp aerial tone & sharpness at all zooms;
@@ -849,10 +909,10 @@ export class RealEarthQuadtree {
 
       const satPromise = fetchOk(satUrl).catch(() => fetchOk(eoxFallbackUrl).catch(() => null))
 
-      const [satRes, demRes, nightRes] = await Promise.all([
+      const [satRes, demRes, nightTex] = await Promise.all([
         satPromise,
         demUrl ? fetch(demUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null) : Promise.resolve(null),
-        nightUrl ? fetch(nightUrl, { mode: 'cors', credentials: 'omit' }).catch(() => null) : Promise.resolve(null),
+        nightPromise,
       ])
       if (!satRes) throw new Error('SAT fetch failed')
 
@@ -873,35 +933,9 @@ export class RealEarthQuadtree {
         }
       }
 
-      let nightTex = null
-      if (nightRes && nightRes.ok) {
-        try {
-          const nightBlob = await nightRes.blob()
-          const nightBitmap = await createImageBitmap(nightBlob)
-          if (this._tiles.has(rec.key)) {
-            nightTex = new THREE.Texture(nightBitmap)
-            nightTex.colorSpace = THREE.SRGBColorSpace
-            nightTex.wrapS = THREE.ClampToEdgeWrapping
-            nightTex.wrapT = THREE.ClampToEdgeWrapping
-            nightTex.minFilter = THREE.LinearFilter
-            nightTex.magFilter = THREE.LinearFilter
-            nightTex.generateMipmaps = false
-            nightTex.needsUpdate = true
-          } else {
-            nightBitmap.close?.()
-          }
-        } catch {
-          nightTex = null
-        }
-      }
-
       // Guard if tile was evicted while downloading
       if (!this._tiles.has(rec.key)) {
         satBitmap.close?.()
-        if (nightTex) {
-          nightTex.image?.close?.()
-          nightTex.dispose()
-        }
         return
       }
 
@@ -942,7 +976,7 @@ export class RealEarthQuadtree {
       const waterOn = this._lastWaterState
       const tideM = this._uTideMeters.value
       const { geo, centerECEF } = this._buildTileGeometry(z, tx, ty, dem, waterOn, tideM)
-      const mat = this._createTileMaterial(satTex, nightTex, bathyTex, demUvTransform)
+      const mat = this._createTileMaterial(satTex, nightTex, bathyTex, demUvTransform, nightUvTransform)
       const mesh = new THREE.Mesh(geo, mat)
       mesh.frustumCulled = false
       mesh.receiveShadow = z >= 15
@@ -1004,10 +1038,7 @@ export class RealEarthQuadtree {
       rec.satTex.image?.close?.()
       rec.satTex.dispose()
     }
-    if (rec.nightTex) {
-      rec.nightTex.image?.close?.()
-      rec.nightTex.dispose()
-    }
+    rec.nightTex = null
     if (rec.bathyTex && rec.bathyTex !== this._defaultBathyTex) {
       const ud = rec.bathyTex.userData || (rec.bathyTex.userData = {})
       ud.refCount = Math.max(0, (ud.refCount || 1) - 1)
@@ -1360,6 +1391,12 @@ export class RealEarthQuadtree {
       cap.mesh.geometry.dispose()
     }
     this._polarMat?.dispose()
+    for (const tex of this._nightTexResolved.values()) {
+      tex.image?.close?.()
+      tex.dispose()
+    }
+    this._nightTexResolved.clear()
+    this._nightTexCache.clear()
     this._blackTex?.dispose()
     this._defaultBathyTex?.dispose()
     this.parent.remove(this.group)
