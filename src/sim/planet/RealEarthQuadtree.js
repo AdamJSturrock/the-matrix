@@ -28,6 +28,7 @@ import {
   encodeBathyTexture,
   evaluateOceanWaterTSL,
 } from './oceanWaterTSL.js'
+import { evaluateSierraOceanTSL, getSierraWaterRuntime } from '../water/sierraWaterTSL.js'
 
 const MAX_MERC_LAT = 85.05112878
 const MAX_DEM_ZOOM = 14
@@ -244,6 +245,11 @@ export class RealEarthQuadtree {
 
     this.demVersion = 0
 
+    // Active water shading style ('classic' | 'sierra'). Visible tiles rebuild their material for
+    // the new style progressively (a few per frame) so a style change never stalls a frame.
+    this._waterStyle = 'classic'
+    this._styleSwapsPerFrame = 16
+
     this._tiles = new Map() // key `${z}/${x}/${y}` -> TileRecord
     this._fetchQueue = []
     this._inFlight = 0
@@ -283,6 +289,7 @@ export class RealEarthQuadtree {
       cachedTiles: 0,
       streaming: 0,
       demTilesReady: 0,
+      sierraTiles: 0,
     }
   }
 
@@ -498,7 +505,14 @@ export class RealEarthQuadtree {
     return caps
   }
 
-  _createTileMaterial(satTex, nightTex = null, bathyTex = null, demUvTransform = null, nightUvTransform = null) {
+  _createTileMaterial(
+    satTex,
+    nightTex = null,
+    bathyTex = null,
+    demUvTransform = null,
+    nightUvTransform = null,
+    waterStyle = 'classic',
+  ) {
     const mat = new THREE.MeshStandardNodeMaterial({
       roughness: 0.86,
       metalness: 0.04,
@@ -528,7 +542,7 @@ export class RealEarthQuadtree {
     const sunDirScene = normalize(this._uSunDirScene)
 
     // Unified single-draw-call WebGPU TSL ocean water VFX (zero z-fighting, 256x256 pixel coastlines!)
-    const ocean = evaluateOceanWaterTSL({
+    const oceanArgs = {
       satRgb,
       bathySample,
       uDir,
@@ -556,7 +570,12 @@ export class RealEarthQuadtree {
         const sE = texture(activeNightTex, uvE).rgb
         return max(sC, max(sW, sE).mul(0.88))
       },
-    })
+    }
+    // Sierra swaps only the water evaluation; land shading, coastline mask & night lights stay shared.
+    const ocean =
+      waterStyle === 'sierra'
+        ? evaluateSierraOceanTSL({ ...oceanArgs, runtime: getSierraWaterRuntime() })
+        : evaluateOceanWaterTSL(oceanArgs)
 
     // Compute micro-PBR land detail ONCE and share across colorNode & roughnessNode
     const micro = sampleMicroDetail(wPos, camDist)
@@ -615,7 +634,30 @@ export class RealEarthQuadtree {
         .add(twiGlow)
     })()
 
+    mat.userData.waterStyle = waterStyle
     return mat
+  }
+
+  /**
+   * Swap a ready tile to the requested water style. The previous style's material is disposed,
+   * so tile memory matches Classic; identical node graphs share one cached GPU pipeline.
+   */
+  _applyTileWaterStyle(rec, style) {
+    if (!rec.mesh || rec.matStyle === style) return false
+    const mat = this._createTileMaterial(
+      rec.satTex,
+      rec.nightTex,
+      rec.bathyTex,
+      rec.demUvTransform,
+      rec.nightUvTransform,
+      style,
+    )
+    const old = rec.mat
+    rec.mesh.material = mat
+    rec.mat = mat
+    rec.matStyle = style
+    if (old && old !== mat) old.dispose()
+    return true
   }
 
   _buildTileGeometry(z, tx, ty, dem, waterVisible, tideM) {
@@ -976,7 +1018,8 @@ export class RealEarthQuadtree {
       const waterOn = this._lastWaterState
       const tideM = this._uTideMeters.value
       const { geo, centerECEF } = this._buildTileGeometry(z, tx, ty, dem, waterOn, tideM)
-      const mat = this._createTileMaterial(satTex, nightTex, bathyTex, demUvTransform, nightUvTransform)
+      const waterStyle = this._waterStyle
+      const mat = this._createTileMaterial(satTex, nightTex, bathyTex, demUvTransform, nightUvTransform, waterStyle)
       const mesh = new THREE.Mesh(geo, mat)
       mesh.frustumCulled = false
       mesh.receiveShadow = z >= 15
@@ -989,6 +1032,9 @@ export class RealEarthQuadtree {
       rec.satTex = satTex
       rec.nightTex = nightTex
       rec.mat = mat
+      rec.matStyle = waterStyle
+      rec.demUvTransform = demUvTransform
+      rec.nightUvTransform = nightUvTransform
       rec.mesh = mesh
       rec.centerECEF = centerECEF
       rec.waterBuilt = waterOn
@@ -1094,6 +1140,11 @@ export class RealEarthQuadtree {
     this._uTideMeters.value = tideM
     this._uCamAlt.value = worldState.camera.altitude
     this._uTime.value = worldState.realElapsedSec
+
+    // Water style: Sierra uniforms are only touched while Sierra is selected.
+    const waterStyle = worldState.water?.style === 'sierra' ? 'sierra' : 'classic'
+    this._waterStyle = waterStyle
+    if (waterStyle === 'sierra') getSierraWaterRuntime().update(worldState)
 
     const wv = worldState.weather?.windVector
     if (wv && Number.isFinite(wv.x) && Number.isFinite(wv.z)) {
@@ -1355,12 +1406,20 @@ export class RealEarthQuadtree {
     }
 
     let maxZ = this.minZoom
+    let styleSwaps = 0
+    let sierraTiles = 0
     for (let i = 0; i < active.length; i++) {
       const r = active[i]
       if (r.z > maxZ) maxZ = r.z
+      // Visible tiles adopt the selected water style first; off-screen tiles switch lazily.
+      if (r.matStyle !== waterStyle && styleSwaps < this._styleSwapsPerFrame) {
+        if (this._applyTileWaterStyle(r, waterStyle)) styleSwaps++
+      }
+      if (r.matStyle === 'sierra') sierraTiles++
       r.mesh.visible = true
       af.ecefToCameraRel(r.centerECEF, camECEF, r.mesh.position)
     }
+    this.stats.sierraTiles = sierraTiles
 
     // Update Arctic/Antarctic polar caps in Float64 RTE space
     for (const cap of this._polarCaps) {

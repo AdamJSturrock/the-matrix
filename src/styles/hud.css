@@ -838,6 +838,28 @@ input[type="range"] {
   box-shadow: 0 0 12px rgba(16, 185, 129, 0.4);
 }
 
+.water-tuning {
+  margin-top: 8px;
+}
+
+.water-tuning[hidden] {
+  display: none;
+}
+
+.water-credit {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-muted);
+  text-decoration: none;
+  opacity: 0.75;
+}
+
+.water-credit:hover {
+  color: var(--accent-cyan);
+  opacity: 1;
+}
+
 .season-block {
   margin-top: 8px;
   padding-top: 7px;

@@ -317,13 +317,15 @@ export class PlanetSystem extends Subsystem {
     if (!p || !t) return {}
     if (p.mode === 'real-earth') {
       const rst = this._realEarth?.stats
+      const sierra = this.ctx?.worldState.water?.style === 'sierra'
       return {
         Mode: 'Real Earth (Live)',
         Imagery: 'Esri + NASA VIIRS',
         Tiles: rst ? `${rst.activeTiles} active (z${rst.maxZoomActive})` : '--',
         '3D DEMs': rst ? `${rst.demTilesReady} Terrarium` : '--',
         Stream: rst?.streaming > 0 ? `${rst.streaming} fetching` : 'Synced',
-        Ocean: t.water ? 'Real Sea + Tides' : 'Dry Bathymetry',
+        Ocean: t.water ? (sierra ? 'Sierra Optics + Tides' : 'Real Sea + Tides') : 'Dry Bathymetry',
+        ...(sierra && t.water ? { 'Sierra Tiles': `${rst?.sierraTiles ?? 0}/${rst?.activeTiles ?? 0}` } : {}),
       }
     }
     const st = this._quadtree?.stats

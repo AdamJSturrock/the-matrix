@@ -121,6 +121,9 @@ export class SimulationKernel {
       // Active God's-Eye optical/sensor vision lens ('daylight' | 'flir' | 'nvg' | 'radar')
       visionLens: 'daylight',
 
+      // Water shading style ('classic' | 'sierra') + Sierra clarity (0.4..1.6) & wind waves (0..1.5)
+      water: { style: 'classic', clarity: 1, waves: 1 },
+
       // Planet configuration shared across subsystems
       planet: {
         mode: 'real-earth', // 'real-earth' | 'procedural'

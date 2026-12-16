@@ -20,6 +20,16 @@
 
 ---
 
+## Adapted Open-Source Code
+
+### Sierra Water (MIT License)
+- **Source**: [Sierra Water by Rehan](https://patch.gg/rehan/sierra-water)
+- **Copyright**: Copyright (c) 2026 Rehan and Sierra Water contributors
+- **License**: MIT, reproduced verbatim in [`src/sim/water/SIERRA_WATER_NOTICE.md`](src/sim/water/SIERRA_WATER_NOTICE.md) and shipped with the site as [`licenses/sierra-water.txt`](public/licenses/sierra-water.txt)
+- **Usage**: The selectable **Sierra** water style (`src/sim/water/`). Lake optics (RGB spectral extinction, beam/diffuse loss, refracted sun, bed return), fixed-frequency shoaling, crossing lake swell and the procedural surface atlas / flow-map advection, rewritten as Three.js TSL for the WebGPU planet tiles and street-level rivers and lakes. Only source code is adapted; no artwork, textures, models, sounds or demo environment are used. The notice lists every modification.
+
+---
+
 ## Runtime Dependencies
 
 ### 3. Three.js (`v0.187.0`, MIT License)

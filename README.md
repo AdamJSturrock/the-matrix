@@ -60,6 +60,7 @@ kernel
 - **ProcThreeTree Forests (`src/sim/flora/ProcForest.js`)**: Real procedural WebGPU TSL forests (`v2.12.1`, MIT) generating cached `English Oak`, `Scots Pine`, `Silver Birch`, and `Monterey Cypress` wood+foliage meshes with live `WeatherSim` wind sway and canopy-top horizon culling.
 - **Shared Radial Terrain Horizon Culling + Debug Visualizer**: A `180` azimuth × `48` quadratic-stepped running max-slope horizon table (`worldState.flora.isHorizonOccluded(x, z, topY)`) shared across grass, crops, trees, and agents—with live per-category culling counters in the HUD and a 3D **Horizon Debug** ridge ring toggle.
 - **God's-Eye Vision Lenses & Scripting API**: Switch live between `Daylight`, `FLIR Thermal`, `Night Vision`, and `Tactical Radar` (zero impact on WebGPU `logarithmicDepthBuffer`), or drive the engine programmatically via `window.__THE_MATRIX__` (`setLens`, `flyTo`, `rideAlong`, `getTelemetrySnapshot`).
+- **Sierra Water (`src/sim/water/`)**: Choose **Controls → Water → Sierra** for lake and river optics adapted from [Sierra Water by Rehan](https://patch.gg/rehan/sierra-water) (MIT). It covers spectral RGB extinction, depth-dependent clarity, crossing wind waves with shoaling, swash lines at the shore, bank-parallel river currents and tide-aware estuaries, on real-Earth seas and street-level rivers and lakes. **Clarity** and **Wind Waves** tune it. **Classic** restores the original water. Share links keep the choice (`waterStyle=sierra&clarity=120&waves=80`), and scripts can call `__THE_MATRIX__.setWaterStyle('sierra', { clarity: 1.2 })`.
 
 ---
 
@@ -138,6 +139,7 @@ The Matrix stands on the shoulders of extraordinary open-source graphics, geospa
 - **[Three.js WebGPU & TSL](https://threejs.org/)** (MIT) — Next-generation WebGPU renderer and node-based Three Shading Language.
 - **[WeedsJS](https://github.com/maxliebscher/WeedsJS)** (`v0.15.0`, MIT) — Vendored procedural CPU geometry for vineyards, agricultural row crops, shoreline reeds, brambles, and wildflower habitats.
 - **[ProcThreeTree](https://github.com/SamG-Coder/ProcThreeTree)** (`v2.12.1`, MIT) — Vendored procedural Three.js trees, procedural bark/foliage maps, and WebGPU TSL wind/forest pipelines.
+- **[Sierra Water by Rehan](https://patch.gg/rehan/sierra-water)** (MIT) — Lake optics, shoaling, crossing lake swell and surface atlas code adapted for the selectable Sierra water style.
 - **[bilawalsidhu/gods-eye-view](https://github.com/bilawalsidhu/gods-eye-view)** (MIT) — Live multi-domain ADS-B aircraft, AIS ships, satellite orbits, tactical globe telemetry, and God's-Eye vision lens inspiration.
 - **Grassworks Radial Terrain Horizon Culling** — Algorithmic inspiration for occluding dense foliage, crops, trees, and agents behind intervening terrain ridges.
 - **[ZyFou/ProceduralPlanets](https://github.com/ZyFou/ProceduralPlanets)** — Spherical procedural planetary terrain & tectonic elevation inspiration.

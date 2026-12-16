@@ -43,6 +43,7 @@ import {
   computeENUBasis,
   fbm2D,
   latLonAltToECEF,
+  smoothstep as smoothstepJS,
 } from '../../core/constants.js'
 import {
   CITY_FACADE_CONSTANTS,
@@ -65,6 +66,13 @@ import {
   pointInAnyPolyUV,
   pointNearAnyRoadUV,
 } from '../vegetation/RealForestSystem.js'
+import {
+  createFallbackShoreTexture,
+  createShoreTexture,
+  createSierraCityWaterMaterial,
+  getSierraWaterRuntime,
+} from '../water/sierraWaterTSL.js'
+import { buildSierraShoreField, classifyWaterKind } from '../water/sierraShoreField.js'
 
 const CITY_ZOOM = 14
 const MAX_MERC_LAT = 85.05112878
@@ -77,6 +85,7 @@ const LAMP_POOL_CAPACITY = 360
 const LAMP_MAX_ALTITUDE_M = 1_200
 const LAMP_MAX_DIST_M = 850
 const LAMP_REBUILD_MOVE_M = 85
+const SIERRA_SHORE_MAX_ALT_M = 4_000
 const MAX_MINIMAP_ROADS = 300
 const MAX_MINIMAP_BUILDINGS = 150
 const SIDEWALK_WIDTH_M = 2.2
@@ -414,6 +423,9 @@ export class RealCitySystem extends Subsystem {
     this._siteRevisionCounter = 0
     this._minimapVersion = 0
 
+    // Sierra water (lazy): per-tile materials & shore fields exist only after Sierra is selected
+    this._sierraFallbackShore = null
+
     this._uSunDirECEF = uniform(new THREE.Vector3(0.5, 0.4, 0.7))
     this._uSunDirScene = uniform(new THREE.Vector3(0.5, 0.6, 0.4))
     this._uTime = uniform(0)
@@ -428,6 +440,7 @@ export class RealCitySystem extends Subsystem {
       treesRendered: 0,
       roadSegsRendered: 0,
       waterTilesRendered: 0,
+      sierraShoresReady: 0,
       streetlightsRendered: 0,
       streaming: 0,
     }
@@ -1208,6 +1221,10 @@ export class RealCitySystem extends Subsystem {
       minimapBuildings: null,
       tileMask: null,
       siteRevision: 0,
+      waterShape: null,
+      sierraWater: null,
+      shoreTex: null,
+      shoreFailed: false,
     }
     this._tiles.set(key, rec)
     this._queue.push(rec)
@@ -1322,12 +1339,79 @@ export class RealCitySystem extends Subsystem {
     rec.treeCount = built.treeCount
     rec.roadSegCount = built.roadSegCount
     rec.hasWater = Boolean(built.waterGeo)
+    // A DEM re-snap re-reads the same MVT polygons, so an existing Sierra shore field stays valid.
+    rec.waterShape = built.waterShape || null
     rec.treeSites = built.treeSites || []
     rec.parkSites = built.parkSites || []
     rec.lampSites = built.lampSites || []
     rec.minimapRoads = built.minimapRoads || []
     rec.minimapBuildings = built.minimapBuildings || []
     rec.tileMask = built.tileMask || null
+  }
+
+  // --- Sierra water (lazy, per tile): material + shore/current field, built only when selected ---
+
+  _createTileSierraWater(rec) {
+    if (!this._sierraFallbackShore) this._sierraFallbackShore = createFallbackShoreTexture()
+    const sw = createSierraCityWaterMaterial({
+      sunDirECEF: this._uSunDirECEF,
+      sunDirScene: this._uSunDirScene,
+      nightGlow: this._uNightGlow,
+      shoreTexture: rec.shoreTex || this._sierraFallbackShore,
+    })
+    const shape = rec.waterShape
+    if (shape) sw.tileOrigin.value.set(shape.tileOffU, shape.tileOffV, 1 / Math.max(1, shape.tileMeters), 0)
+    // Tile-local East/South in scene space so the bank-parallel current follows real geography
+    const af = this.ctx.anchorFrame
+    const mid = tileUVToLatLon(CITY_ZOOM, rec.tx, rec.ty, 0.5, 0.5)
+    const enu = computeENUBasis(mid.latDeg, mid.lonDeg)
+    af.ecefDirToScene(enu.east, sw.tileEast.value).normalize()
+    af.ecefDirToScene({ x: -enu.north.x, y: -enu.north.y, z: -enu.north.z }, sw.tileSouth.value).normalize()
+    return sw
+  }
+
+  _buildTileShoreTexture(rec, ws) {
+    const shape = rec.waterShape
+    if (!shape || shape.polygons.length === 0) return null
+    const sampleElev = ws.planet?.sampleRealElevation
+    const elevAtUV = sampleElev
+      ? (u, v) => {
+          const ll = tileUVToLatLon(CITY_ZOOM, rec.tx, rec.ty, u, v)
+          return sampleElev(ll.latDeg, ll.lonDeg)
+        }
+      : null
+    const field = buildSierraShoreField(shape.polygons, { tileMeters: shape.tileMeters, elevAtUV })
+    return createShoreTexture(field.data, field.size)
+  }
+
+  /** Point a visible water mesh at the active style (cheap; no rasterization here). */
+  _syncTileWaterStyle(rec, sierra, ws) {
+    const mesh = rec.waterMesh
+    if (!sierra) {
+      if (mesh.material !== this._waterMat) mesh.material = this._waterMat
+      return
+    }
+    if (!rec.sierraWater) rec.sierraWater = this._createTileSierraWater(rec)
+    const sw = rec.sierraWater
+    // Estuaries near sea level breathe with the live tide (shallows cover & uncover)
+    const tideM = ws.astronomy?.tideMeters ?? 0
+    const estuary = 1 - smoothstepJS(1.5, 5, rec.midGround ?? 0)
+    sw.tileTide.value = tideM * estuary
+    if (mesh.material !== sw.material) mesh.material = sw.material
+  }
+
+  /** Rasterize a tile's Sierra shore/current field once. Returns true if work was done. */
+  _ensureTileShoreField(rec, ws) {
+    if (rec.shoreTex || rec.shoreFailed || !rec.waterShape || !rec.sierraWater) return false
+    try {
+      rec.shoreTex = this._buildTileShoreTexture(rec, ws)
+      if (rec.shoreTex) rec.sierraWater.shoreNode.value = rec.shoreTex
+      else rec.shoreFailed = true
+    } catch (err) {
+      rec.shoreFailed = true
+      console.warn('[RealCitySystem] Sierra shore field skipped for tile', rec.key, err)
+    }
+    return true
   }
 
   // =========================================================================
@@ -1404,6 +1488,7 @@ export class RealCitySystem extends Subsystem {
       buildingCount: bldg.count,
       minimapBuildings: bldg.minimapBuildings || [],
       waterGeo: water.geo,
+      waterShape: water.shape || null,
       roadGeo: roads.geo,
       roadSegCount: roads.segCount,
       minimapRoads: roads.minimapRoads || [],
@@ -1852,6 +1937,8 @@ export class RealCitySystem extends Subsystem {
     let vertCount = 0
     const tileOffU = (tx & 15) * tileMeters
     const tileOffV = (ty & 15) * tileMeters
+    // Compact tile-uv rings kept for the lazily built Sierra shore field (never rasterized in Classic).
+    const shapePolys = []
 
     for (let i = 0; i < layer.length; i++) {
       if (vertCount > MAX_VERTS_PER_MESH - 16) break
@@ -1865,6 +1952,7 @@ export class RealCitySystem extends Subsystem {
       // seamlessly across the entire globe (prevents L-shaped z14 city-tile water boundaries!).
       if (cls === 'ocean' || cls === 'sea' || cls === 'bay' || cls === 'strait') continue
       const isInlandPond = cls === 'pond' || cls === 'lake' || cls === 'swimming_pool' || cls === 'fountain' ? 1.0 : 0.0
+      const waterKind = classifyWaterKind(cls)
       const extent = f.extent || 4096
       const polygons = classifyRings(f.loadGeometry())
       if (!polygons.length) continue
@@ -1877,6 +1965,7 @@ export class RealCitySystem extends Subsystem {
         const flat2D = []
         const holeIndices = []
         const ringUVs = []
+        const polyRings = []
 
         for (let ri = 0; ri < rings.length; ri++) {
           const ring = rings[ri]
@@ -1889,17 +1978,22 @@ export class RealCitySystem extends Subsystem {
           }
           if (len < 3) continue
 
+          const ringFlat = new Float32Array(len * 2)
           for (let k = 0; k < len; k++) {
             const u = ring[k].x / extent
             const v = ring[k].y / extent
             flat2D.push(u, v)
             ringUVs.push([u, v])
+            ringFlat[2 * k] = u
+            ringFlat[2 * k + 1] = v
           }
+          polyRings.push(ringFlat)
         }
 
         if (ringUVs.length < 3 || vertCount + ringUVs.length > MAX_VERTS_PER_MESH) continue
         const tris = Earcut.triangulate(flat2D, holeIndices, 2)
         if (tris.length < 3) continue
+        shapePolys.push({ rings: polyRings, kind: waterKind })
 
         const baseIdx = vertCount
         for (let k = 0; k < ringUVs.length; k++) {
@@ -1950,7 +2044,7 @@ export class RealCitySystem extends Subsystem {
         ? new THREE.Uint32BufferAttribute(indices, 1)
         : new THREE.Uint16BufferAttribute(indices, 1),
     )
-    return { geo }
+    return { geo, shape: { polygons: shapePolys, tileOffU, tileOffV, tileMeters } }
   }
 
   // --- Layer 3: Real 3D Crisp Asphalt Roads, Raised Concrete Sidewalks, Stone Plazas & Bridge Parapets ---
@@ -3244,6 +3338,11 @@ export class RealCitySystem extends Subsystem {
       this._group.remove(rec.group)
       rec.group = null
     }
+    rec.sierraWater?.material.dispose()
+    rec.sierraWater = null
+    rec.shoreTex?.dispose()
+    rec.shoreTex = null
+    rec.waterShape = null
     rec.rawBytes = null
     rec.probeElevs = null
     rec.treeSites = null
@@ -3492,6 +3591,13 @@ export class RealCitySystem extends Subsystem {
     }
 
     const showWater = Boolean(ws.toggles.water)
+    const sierraWater = showWater && ws.water?.style === 'sierra'
+    if (sierraWater) getSierraWaterRuntime().update(ws)
+    // Bank shallows & currents are sub-pixel from high up: rasterize fields below 4 km, nearest first
+    const buildShores = sierraWater && ws.camera.altitude < SIERRA_SHORE_MAX_ALT_M
+    let sierraShoresReady = 0
+    let shoreCandidate = null
+    let shoreCandidateD2 = Infinity
     const procTreesActive = Boolean(ws.cities?.realForestActive || ws.cities?.procTreesActive || this._forestSystem)
 
     const { tx: cx, ty: cy } = latLonToTileXY(ws.camera.latDeg, ws.camera.lonDeg, CITY_ZOOM)
@@ -3584,6 +3690,21 @@ export class RealCitySystem extends Subsystem {
           af.ecefToCameraRel(rec.centerECEF, camECEF, rec.group.position)
           if (rec.waterMesh) {
             rec.waterMesh.visible = showWater
+            if (showWater) {
+              this._syncTileWaterStyle(rec, sierraWater, ws)
+              if (sierraWater && rec.shoreTex) {
+                sierraShoresReady++
+              } else if (buildShores && rec.waterShape && !rec.shoreFailed) {
+                const adx = Math.abs(rec.tx - cx)
+                const ddx = Math.min(adx, n - adx)
+                const ddy = rec.ty - cy
+                const d2 = ddx * ddx + ddy * ddy
+                if (d2 < shoreCandidateD2) {
+                  shoreCandidateD2 = d2
+                  shoreCandidate = rec
+                }
+              }
+            }
           }
           if (rec.treeMesh) {
             rec.treeMesh.visible = !procTreesActive
@@ -3607,6 +3728,11 @@ export class RealCitySystem extends Subsystem {
         this._disposeTile(rec)
         this._tiles.delete(key)
       }
+    }
+
+    // At most one Sierra shore field per frame (a few ms of CPU), nearest water tile first
+    if (shoreCandidate && this._ensureTileShoreField(shoreCandidate, ws) && shoreCandidate.shoreTex) {
+      sierraShoresReady++
     }
 
     const siteSig = this._publishCityFloraSites(ws, activeReadyTiles)
@@ -3637,6 +3763,7 @@ export class RealCitySystem extends Subsystem {
     this.stats.treesRendered = procTreesActive ? (ws.flora?.culling?.trees?.visible ?? trees) : trees
     this.stats.roadSegsRendered = roadSegs
     this.stats.waterTilesRendered = waterTiles
+    this.stats.sierraShoresReady = sierraShoresReady
     this.stats.streetlightsRendered = showLamps ? this._lampActiveCount : 0
     this.stats.streaming = this._inFlight
   }
@@ -3659,6 +3786,9 @@ export class RealCitySystem extends Subsystem {
       '3D Trees': this.stats.treesRendered.toLocaleString(),
       'Road Segs': this.stats.roadSegsRendered.toLocaleString(),
       'Water Tiles': this.stats.waterTilesRendered,
+      ...(this.ctx?.worldState.water?.style === 'sierra' && this.ctx?.worldState.toggles.water
+        ? { 'Sierra Shores': `${this.stats.sierraShoresReady}/${this.stats.waterTilesRendered}` }
+        : {}),
       Streaming: this.stats.streaming > 0 ? `${this.stats.streaming} in-flight` : 'Ready',
     }
   }
@@ -3671,6 +3801,7 @@ export class RealCitySystem extends Subsystem {
     this._facadeAtlas?.dispose()
     this._buildingMat?.dispose()
     this._waterMat?.dispose()
+    this._sierraFallbackShore?.dispose()
     this._roadMat?.dispose()
     this._treeMat?.dispose()
     this._lampPostGeo?.dispose()

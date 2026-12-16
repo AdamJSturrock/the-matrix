@@ -149,6 +149,30 @@ const valueNoise2PeriodicGrad = Fn(([p, period]) => {
 })
 
 /**
+ * Per-pixel 256x256 bathymetry water mask with subtle Esri coastal refinement for harbors,
+ * piers & bays plus the live tide bias. Shared by every water style so switching styles never
+ * moves the coastline.
+ */
+export function oceanWaterMaskTSL({ satRgb, bathySample, tideMeters = float(0.0), waterVisible = float(1.0) }) {
+  const rawSeaMask = bathySample.b
+  const isCoastalBand = smoothstep(0.15, 0.85, rawSeaMask).mul(
+    float(1.0).sub(smoothstep(0.84, 0.99, rawSeaMask)),
+  )
+  const blueOverRed = smoothstep(0.015, 0.06, satRgb.b.sub(satRgb.r))
+  const greenOverRed = smoothstep(-0.025, 0.02, satRgb.g.sub(satRgb.r))
+  const notBrightCloud = float(1.0).sub(smoothstep(0.55, 0.82, satRgb.r))
+  const satWaterScore = blueOverRed.mul(greenOverRed).mul(notBrightCloud)
+
+  const tideBias = clamp(tideMeters.mul(0.055), -0.10, 0.10).mul(isCoastalBand)
+  const refinedSea = clamp(
+    rawSeaMask.add(satWaterScore.sub(0.38).mul(isCoastalBand).mul(0.72)).add(tideBias),
+    0.0,
+    1.0,
+  )
+  return smoothstep(0.22, 0.72, refinedSea).mul(waterVisible)
+}
+
+/**
  * Evaluate Real WebGPU TSL Ocean Water VFX for Earth tiles in a single unified pass:
  *  - Per-pixel 256x256 bathymetry water mask + Esri coastal harbor/pier refinement
  *  - Beer-Lambert bathymetric coloring (turquoise reefs -> cerulean shelf -> unified sapphire abyss)
@@ -181,23 +205,8 @@ export function evaluateOceanWaterTSL({
   sampleNightRefl = null,
 }) {
   // 1. Per-pixel 256x256 water mask with subtle Esri coastal refinement for harbors, piers & bays
-  const rawSeaMask = bathySample.b
   const surfZone01 = bathySample.a
-  const isCoastalBand = smoothstep(0.15, 0.85, rawSeaMask).mul(
-    float(1.0).sub(smoothstep(0.84, 0.99, rawSeaMask)),
-  )
-  const blueOverRed = smoothstep(0.015, 0.06, satRgb.b.sub(satRgb.r))
-  const greenOverRed = smoothstep(-0.025, 0.02, satRgb.g.sub(satRgb.r))
-  const notBrightCloud = float(1.0).sub(smoothstep(0.55, 0.82, satRgb.r))
-  const satWaterScore = blueOverRed.mul(greenOverRed).mul(notBrightCloud)
-
-  const tideBias = clamp(tideMeters.mul(0.055), -0.10, 0.10).mul(isCoastalBand)
-  const refinedSea = clamp(
-    rawSeaMask.add(satWaterScore.sub(0.38).mul(isCoastalBand).mul(0.72)).add(tideBias),
-    0.0,
-    1.0,
-  )
-  const waterMask = smoothstep(0.22, 0.72, refinedSea).mul(waterVisible)
+  const waterMask = oceanWaterMaskTSL({ satRgb, bathySample, tideMeters, waterVisible })
 
   // 2. Beer-Lambert Bathymetric Ocean Coloring (eliminates mismatched Esri deep-ocean tile seams!)
   const depthShelf = bathySample.r.mul(400.0)

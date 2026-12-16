@@ -1,6 +1,7 @@
 import { CAMERA_PRESETS, REAL_EARTH_DESTINATIONS } from '../core/CameraRig.js'
 import { formatAltitude, formatLatLon } from '../core/constants.js'
 import { MINIMAP_SIZE_PX, Minimap, formatTraversalSpeedBadge } from './Minimap.js'
+import { applyWaterSettings } from '../sim/water/waterSettings.js'
 
 const TRAVERSAL_PILLS = [
   { id: 'free', label: 'Free', title: 'Free Earth-to-Street Camera (G to cycle)' },
@@ -27,6 +28,15 @@ export const VISION_LENSES = [
   { id: 'flir', label: 'FLIR Thermal', banner: 'FLIR // LWIR 8–14μm WHITE-HOT' },
   { id: 'nvg', label: 'Night Vision', banner: 'NVG // GEN-III GREEN PHOSPHOR' },
   { id: 'radar', label: 'Tactical Radar', banner: 'SAR // X-BAND TACTICAL RADAR' },
+]
+
+export const WATER_STYLE_OPTIONS = [
+  { id: 'classic', label: 'Classic', title: 'Original ocean, river and lake shading' },
+  {
+    id: 'sierra',
+    label: 'Sierra',
+    title: 'Sierra lake and river optics: depth-dependent clarity, wind ripples, shoals, shorelines and currents',
+  },
 ]
 
 const TIME_SCALES = [
@@ -162,6 +172,44 @@ export class Hud {
     }
     this.refresh(true)
     return def.id
+  }
+
+  /**
+   * Apply a partial water settings patch (`{ style, clarity, waves }`) to `worldState.water`.
+   * Returns a copy of the normalized settings.
+   */
+  setWaterSettings(patch = {}, emit = true) {
+    const ws = this.kernel.worldState
+    const prevStyle = ws.water?.style
+    ws.water = applyWaterSettings(ws.water, patch)
+    if (emit) {
+      this.kernel.events.emit('water:changed', { ...ws.water, styleChanged: prevStyle !== ws.water.style })
+    }
+    this.refresh(true)
+    return { ...ws.water }
+  }
+
+  _syncWaterControls() {
+    if (!this._els.waterStyles) return
+    const water = this.kernel.worldState.water || { style: 'classic', clarity: 1, waves: 1 }
+    const activeWater = WATER_STYLE_OPTIONS.find((o) => o.id === water.style) ?? WATER_STYLE_OPTIONS[0]
+    if (this._els.waterStyleLabel) this._els.waterStyleLabel.textContent = activeWater.label
+    for (const btn of this._els.waterStyles.querySelectorAll('[data-water-style]')) {
+      const on = btn.dataset.waterStyle === activeWater.id
+      btn.classList.toggle('active', on)
+      btn.setAttribute('aria-pressed', String(on))
+    }
+    if (this._els.waterTuning) this._els.waterTuning.hidden = activeWater.id !== 'sierra'
+    const clarityPct = Math.round((water.clarity ?? 1) * 100)
+    const wavesPct = Math.round((water.waves ?? 1) * 100)
+    if (this._els.waterClarityValue) this._els.waterClarityValue.textContent = `${clarityPct}%`
+    if (this._els.waterWavesValue) this._els.waterWavesValue.textContent = `${wavesPct}%`
+    if (this._els.waterClaritySlider && document.activeElement !== this._els.waterClaritySlider) {
+      this._els.waterClaritySlider.value = String(clarityPct)
+    }
+    if (this._els.waterWavesSlider && document.activeElement !== this._els.waterWavesSlider) {
+      this._els.waterWavesSlider.value = String(wavesPct)
+    }
   }
 
   setDrawer(side, open) {
@@ -416,6 +464,32 @@ export class Hud {
               <button class="btn" data-weather-preset="clear">Clear</button>
               <button class="btn" data-weather-preset="clouds">Clouds</button>
               <button class="btn" data-weather-preset="storm">⚡ Storm</button>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="section-title">
+              <span>Water</span>
+              <span data-el="waterStyleLabel">Classic</span>
+            </div>
+            <div class="btn-group" data-el="waterStyles">
+              ${WATER_STYLE_OPTIONS.map(
+                (o) =>
+                  `<button class="btn ${o.id === 'classic' ? 'active' : ''}" data-water-style="${o.id}" title="${o.title}" aria-pressed="${o.id === 'classic'}">${o.label}</button>`,
+              ).join('')}
+            </div>
+            <div class="water-tuning" data-el="waterTuning" hidden>
+              <div class="control-row">
+                <span>Clarity</span>
+                <strong data-el="waterClarityValue">100%</strong>
+              </div>
+              <input type="range" min="40" max="160" step="5" value="100" data-el="waterClaritySlider" aria-label="Water clarity" />
+              <div class="control-row">
+                <span>Wind Waves</span>
+                <strong data-el="waterWavesValue">100%</strong>
+              </div>
+              <input type="range" min="0" max="150" step="5" value="100" data-el="waterWavesSlider" aria-label="Wind waves" />
+              <a class="water-credit" href="licenses/sierra-water.txt" target="_blank" rel="noopener noreferrer">Sierra Water by Rehan · MIT</a>
             </div>
           </div>
 
@@ -759,6 +833,22 @@ export class Hud {
       this.refresh(true)
     })
 
+    // Water style (Classic | Sierra) + Sierra clarity & wind wave tuning
+    this._els.waterStyles?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-water-style]')
+      if (!btn) return
+      this.setWaterSettings({ style: btn.dataset.waterStyle })
+    })
+    // Sliders only touch the blackboard & their labels (no full HUD refresh per drag event)
+    this._els.waterClaritySlider?.addEventListener('input', (e) => {
+      applyWaterSettings(ws.water, { clarity: Number(e.target.value) / 100 })
+      this._syncWaterControls()
+    })
+    this._els.waterWavesSlider?.addEventListener('input', (e) => {
+      applyWaterSettings(ws.water, { waves: Number(e.target.value) / 100 })
+      this._syncWaterControls()
+    })
+
     // Vision Lens selector + 'V' / 'H' / 'M' hotkeys
     this._els.lensSelector.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-lens-btn]')
@@ -1033,6 +1123,9 @@ export class Hud {
     for (const btn of this.rootEl.querySelectorAll('[data-weather-preset]')) {
       btn.classList.toggle('active', btn.dataset.weatherPreset === activeWeatherPreset)
     }
+
+    // Water style & Sierra tuning sync
+    this._syncWaterControls()
 
     // Vision Lens buttons sync
     if (this._els.lensSelector) {

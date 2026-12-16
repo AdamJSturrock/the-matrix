@@ -17,6 +17,7 @@ import { ProcForest } from './sim/flora/ProcForest.js'
 import { LiveTelemetrySim } from './sim/telemetry/LiveTelemetrySim.js'
 import { CrowdSim } from './sim/agents/CrowdSim.js'
 import { AudioSim } from './sim/audio/AudioSim.js'
+import { applyWaterSettings, parseWaterUrlParams, writeWaterUrlParams } from './sim/water/waterSettings.js'
 
 const VALID_PRESETS = new Set(['street', 'valley', 'sky', 'leo', 'orbit'])
 const VALID_LENSES = new Set(['daylight', 'flir', 'nvg', 'radar'])
@@ -111,6 +112,11 @@ function applyUrlState(kernel, cameraRig, search = window.location.search) {
     }
   }
 
+  const waterPatch = parseWaterUrlParams(params)
+  if (waterPatch) {
+    applyWaterSettings(ws.water, waterPatch)
+  }
+
   return true
 }
 
@@ -142,6 +148,8 @@ function buildShareUrl(kernel, cameraRig) {
       params.set(key, ws.toggles[key] ? '1' : '0')
     }
   }
+
+  writeWaterUrlParams(params, ws.water)
 
   const url = new URL(window.location.href)
   url.search = params.toString()
@@ -248,6 +256,9 @@ async function bootstrap() {
       hud.refresh(true)
       return presetId
     },
+    setWaterStyle(style, tuning = {}) {
+      return hud.setWaterSettings({ ...tuning, style })
+    },
     flyToDestination(destId, immediate = false) {
       kernel.worldState.planet.mode = 'real-earth'
       cameraRig.flyToDestination(destId, immediate)
@@ -329,6 +340,7 @@ async function bootstrap() {
           localPos: { ...ws.camera.localPos },
         },
         toggles: { ...ws.toggles },
+        water: { ...ws.water },
         astronomy: {
           sunElevationDeg: ws.astronomy.sunElevationDeg,
           sunAzimuthDeg: ws.astronomy.sunAzimuthDeg,
