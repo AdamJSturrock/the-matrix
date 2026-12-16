@@ -394,10 +394,28 @@ test('RealCitySystem builds sidewalks/curbs/plazas/bridge parapets, rural flora 
   assert.equal(city._lampGroup.visible, true)
   assert.equal(city._lampGlowMesh.visible, true)
 
-  // High altitude (>= 1,200 m) hides streetlights cleanly
+  // High altitude retires the posts but keeps the lamp clusters.
   ws.camera.altitude = 1500
   city.render(null, null, null, ws)
   assert.equal(city._lampGroup.visible, false)
+  ws.camera.ecef = latLonAltToECEF(37.78, -122.42, 1500)
+  city.render(null, null, null, ws)
+  assert.equal(city._lampLod.mesh.visible, true)
+  assert.ok(city._lampLod.stats.blocks + city._lampLod.stats.districts > 0)
+
+  ws.astronomy.sunElevationDeg = 25
+  city.render(null, null, null, ws)
+  assert.equal(city._lampLod.mesh.visible, false)
+  ws.astronomy.sunElevationDeg = -6
+  city.render(null, null, null, ws)
+  assert.equal(city._lampLod.mesh.visible, true)
+  ws.camera.altitude = 3000
+  city.render(null, null, null, ws)
+  assert.equal(city._lampLod.mesh.visible, false)
+  ws.camera.altitude = 1500
+  ws.toggles.cities = false
+  city.render(null, null, null, ws)
+  assert.equal(city._lampLod.mesh.visible, false)
 
   city.dispose()
 })

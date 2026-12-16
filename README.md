@@ -25,6 +25,12 @@ npm run dev
 
 Open the local Vite URL in any WebGPU-capable browser (Chrome, Edge, Safari, Firefox Nightly). Three.js r187 automatically falls back to WebGL2 on older browsers.
 
+### Night streetlights
+
+Fly toward a city on the night side of Real Earth with cities enabled. Below 3 km, district glows fade in over the satellite night layer and resolve into blocks, individual bulbs and finally the street-level lamps. The city telemetry shows the number of individual, block and district glows. Counts overlap during transitions.
+
+The renderer groups the lamp sites on loaded road tiles into fixed 96 m blocks and 288 m districts. Each glow represents the combined light of its members. This affects visible halos only. The road material still shades its own pools of light.
+
 ### Controls
 
 | Input | Action |

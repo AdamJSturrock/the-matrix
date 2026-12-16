@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu'
+import { HALO_START_M, HALO_FULL_M } from './streetlightLod.js'
 import {
   Fn,
   attribute,
@@ -356,7 +357,7 @@ export function createStreetlightGlowMaterial(uNightGlow = uniform(0)) {
 
   mat.opacityNode = Fn(() => {
     const dist = cameraPosition.sub(positionWorld).length()
-    const distFade = float(1.0).sub(smoothstep(780.0, 1180.0, dist))
+    const distFade = float(1.0).sub(smoothstep(HALO_START_M, HALO_FULL_M, dist))
     return clamp(vGlowAlpha.mul(uNightGlow).mul(distFade), 0.0, 1.0)
   })()
 

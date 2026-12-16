@@ -51,6 +51,7 @@ import {
   evalInteriorRoomTSL,
   evalMasonryWeatheringTSL,
 } from './cityFacadeTSL.js'
+import { StreetlightLod, VIIRS_HANDOFF_M } from './streetlightLod.js'
 import { createCityFacadeAtlas } from './cityFacadeAtlas.js'
 import {
   buildStreetlightGlowGeometry,
@@ -399,6 +400,7 @@ export class RealCitySystem extends Subsystem {
     this._waterMat = null
     this._roadMat = null
     this._treeMat = null
+    this._lampLod = null
     this._lampGroup = null
     this._lampPostGeo = null
     this._lampPostMat = null
@@ -491,6 +493,11 @@ export class RealCitySystem extends Subsystem {
     this._lampGlowMesh.count = 0
     this._lampGlowMesh.visible = false
     this._lampGroup.add(this._lampGlowMesh)
+
+    // Thirteen active tiles in the z14 diamond. Cluster positions are
+    // camera-relative, unlike the independently anchored pole instances.
+    this._lampLod = new StreetlightLod(13 * MAX_LAMPS_PER_TILE, this._uNightGlow)
+    this._group.add(this._lampLod.mesh)
 
     const ws = ctx.worldState
     if (!ws.cities) {
@@ -3528,13 +3535,14 @@ export class RealCitySystem extends Subsystem {
   render(renderer, scene, camera, worldState) {
     void renderer
     void scene
-    void camera
 
     this._frameCounter++
     const ws = worldState
     const showCities = ws.planet.mode === 'real-earth' && ws.toggles.cities && ws.camera.altitude < 22_000
     this._group.visible = showCities
     if (!showCities) {
+      this._lampLod.hide()
+      this._lampLod.signature = null
       if (this._lastActiveSiteKey !== '') {
         this._lastActiveSiteKey = ''
         this._lastLampSyncKey = ''
@@ -3737,7 +3745,14 @@ export class RealCitySystem extends Subsystem {
 
     const siteSig = this._publishCityFloraSites(ws, activeReadyTiles)
 
-    // Instanced streetlights: visible only below 1,200 m altitude, Float64 RTE anchored!
+    if (nightGlow > 0.005 && ws.camera.altitude < VIIRS_HANDOFF_M) {
+      this._lampLod.sync(activeReadyTiles, siteSig)
+      this._lampLod.update(af, camECEF, ws.camera.altitude, camera)
+    } else {
+      this._lampLod.hide()
+    }
+
+    // Retain the existing near-field model and shadow budget.
     const showLamps = ws.camera.altitude < LAMP_MAX_ALTITUDE_M
     if (this._lampGroup) {
       if (showLamps) {
@@ -3786,6 +3801,11 @@ export class RealCitySystem extends Subsystem {
       '3D Trees': this.stats.treesRendered.toLocaleString(),
       'Road Segs': this.stats.roadSegsRendered.toLocaleString(),
       'Water Tiles': this.stats.waterTilesRendered,
+      ...(this._lampLod?.mesh.visible ? {
+        'Lamp glows (single / block / district)': [
+          this._lampLod.stats.singles, this._lampLod.stats.blocks, this._lampLod.stats.districts,
+        ].join(' / '),
+      } : {}),
       ...(this.ctx?.worldState.water?.style === 'sierra' && this.ctx?.worldState.toggles.water
         ? { 'Sierra Shores': `${this.stats.sierraShoresReady}/${this.stats.waterTilesRendered}` }
         : {}),
@@ -3804,6 +3824,7 @@ export class RealCitySystem extends Subsystem {
     this._sierraFallbackShore?.dispose()
     this._roadMat?.dispose()
     this._treeMat?.dispose()
+    this._lampLod?.dispose()
     this._lampPostGeo?.dispose()
     this._lampPostMat?.dispose()
     this._lampPostMesh?.dispose?.()
